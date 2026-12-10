@@ -1,0 +1,17 @@
+//! Rusty Record core.
+//!
+//! Everything in this crate is UI-agnostic so it can be reused by the desktop
+//! app today and a mobile (Tauri Android/iOS) build later.
+
+pub mod db;
+pub mod downloader;
+pub mod models;
+pub mod player;
+pub mod settings;
+pub mod tools;
+pub mod util;
+
+pub use db::Db;
+pub use models::*;
+pub use player::{Player, PlayerState, Repeat};
+pub use settings::Settings;

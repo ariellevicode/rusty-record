@@ -1,0 +1,113 @@
+//! Rusty Record desktop shell: wires the `rr-core` engine to Tauri windows,
+//! the system tray and media keys.
+//!
+//! RAM strategy: the audio engine lives in a plain Rust thread. Minimizing or
+//! closing the window *destroys* the webview (not just hides it), so while
+//! music plays in the background only the Rust process + tray icon remain.
+
+mod commands;
+mod state;
+mod ui;
+
+use rr_core::{Db, Player, Repeat, Settings};
+use state::{AppState, Paths};
+use std::sync::atomic::Ordering;
+use tauri::{Manager, RunEvent};
+
+pub fn run() {
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(desktop)]
+    {
+        // Must be the first plugin: a second launch just re-opens the window.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| ui::open_main(app)));
+    }
+
+    builder
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let paths = Paths::resolve(&handle)?;
+            std::fs::create_dir_all(&paths.data)?;
+            let settings = Settings::load(&paths.settings);
+            let db = Db::open(&paths.data.join("library.db")).map_err(|e| e.to_string())?;
+
+            // Allow the webview to show cover art from folders we know about.
+            let music_dir = settings.download_dir_or(&paths.default_music);
+            ui::allow_dir(&handle, &music_dir);
+            if let Ok(songs) = db.songs(None) {
+                let mut seen = std::collections::HashSet::new();
+                for s in songs {
+                    if let Some(parent) = s.thumb.as_deref().and_then(|t| std::path::Path::new(t).parent()) {
+                        if seen.insert(parent.to_path_buf()) {
+                            ui::allow_dir(&handle, parent);
+                        }
+                    }
+                }
+            }
+
+            let ui_handle = handle.clone();
+            let player = Player::spawn(
+                settings.volume,
+                settings.shuffle,
+                Repeat::parse(&settings.repeat),
+                move |st| ui::on_player_change(&ui_handle, st),
+            );
+
+            app.manage(AppState::new(db, player, settings.clone(), paths));
+
+            #[cfg(desktop)]
+            {
+                ui::setup_tray(&handle)?;
+                ui::setup_media_keys(&handle, settings.media_keys)?;
+            }
+            ui::open_main(&handle);
+            Ok(())
+        })
+        .on_window_event(ui::on_window_event)
+        .invoke_handler(tauri::generate_handler![
+            commands::get_songs,
+            commands::get_playlists,
+            commands::get_playlist_songs,
+            commands::create_playlist,
+            commands::rename_playlist,
+            commands::delete_playlist,
+            commands::add_to_playlist,
+            commands::remove_from_playlist,
+            commands::reorder_playlist,
+            commands::update_song,
+            commands::delete_songs,
+            commands::play_songs,
+            commands::play_next,
+            commands::enqueue,
+            commands::player_cmd,
+            commands::get_player_state,
+            commands::start_download,
+            commands::cancel_download,
+            commands::get_settings,
+            commands::save_settings,
+            commands::get_info,
+            commands::import_folder,
+            commands::update_downloader,
+            commands::reinstall_downloader,
+            commands::open_folder,
+            commands::toggle_mini,
+            commands::open_main_window,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Rusty Record")
+        .run(|app, event| {
+            if let RunEvent::ExitRequested { code, api, .. } = event {
+                // `code == None` means "the last window closed", not "Quit".
+                if code.is_none() {
+                    let st = app.state::<AppState>();
+                    let hiding = st.hiding_to_tray.swap(false, Ordering::SeqCst);
+                    let close_to_tray = st.settings.lock().map(|s| s.close_to_tray).unwrap_or(true);
+                    if hiding || close_to_tray {
+                        api.prevent_exit();
+                    }
+                }
+            }
+        });
+}

@@ -1,0 +1,385 @@
+//! Commands callable from the UI (`invoke("name", {...})`).
+
+use crate::state::AppState;
+use crate::ui;
+use rr_core::downloader::{self, CancelHandle, DlEvent, Request};
+use rr_core::player::Cmd;
+use rr_core::tools::Tools;
+use rr_core::{Playlist, PlayerState, Repeat, Settings, Song};
+use serde::Serialize;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use tauri::{AppHandle, Manager, State};
+
+type R<T> = Result<T, String>;
+
+fn e<E: std::fmt::Display>(err: E) -> String {
+    err.to_string()
+}
+
+// ---------------- library ----------------
+
+#[tauri::command]
+pub fn get_songs(st: State<AppState>, search: Option<String>) -> R<Vec<Song>> {
+    st.db.lock().unwrap().songs(search.as_deref()).map_err(e)
+}
+
+#[tauri::command]
+pub fn get_playlists(st: State<AppState>) -> R<Vec<Playlist>> {
+    st.db.lock().unwrap().playlists().map_err(e)
+}
+
+#[tauri::command]
+pub fn get_playlist_songs(st: State<AppState>, id: i64) -> R<Vec<Song>> {
+    st.db.lock().unwrap().playlist_songs(id).map_err(e)
+}
+
+#[tauri::command]
+pub fn create_playlist(st: State<AppState>, name: String, song_ids: Option<Vec<i64>>) -> R<i64> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Give the playlist a name".into());
+    }
+    let db = st.db.lock().unwrap();
+    let id = db.create_playlist(name).map_err(e)?;
+    if let Some(ids) = song_ids {
+        db.add_to_playlist(id, &ids).map_err(e)?;
+    }
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn rename_playlist(st: State<AppState>, id: i64, name: String) -> R<()> {
+    st.db.lock().unwrap().rename_playlist(id, name.trim()).map_err(e)
+}
+
+#[tauri::command]
+pub fn delete_playlist(st: State<AppState>, id: i64) -> R<()> {
+    st.db.lock().unwrap().delete_playlist(id).map_err(e)
+}
+
+#[tauri::command]
+pub fn add_to_playlist(st: State<AppState>, playlist_id: i64, song_ids: Vec<i64>) -> R<usize> {
+    st.db.lock().unwrap().add_to_playlist(playlist_id, &song_ids).map_err(e)
+}
+
+#[tauri::command]
+pub fn remove_from_playlist(st: State<AppState>, playlist_id: i64, song_id: i64) -> R<()> {
+    st.db.lock().unwrap().remove_from_playlist(playlist_id, song_id).map_err(e)
+}
+
+#[tauri::command]
+pub fn reorder_playlist(st: State<AppState>, playlist_id: i64, song_ids: Vec<i64>) -> R<()> {
+    st.db.lock().unwrap().reorder_playlist(playlist_id, &song_ids).map_err(e)
+}
+
+#[tauri::command]
+pub fn update_song(st: State<AppState>, id: i64, title: String, artist: String) -> R<()> {
+    st.db.lock().unwrap().update_song(id, title.trim(), artist.trim()).map_err(e)
+}
+
+/// Remove songs from the library; optionally delete the audio + cover files too.
+#[tauri::command]
+pub fn delete_songs(st: State<AppState>, ids: Vec<i64>, delete_files: bool) -> R<usize> {
+    let db = st.db.lock().unwrap();
+    let mut n = 0;
+    for id in ids {
+        if let Some(s) = db.delete_song(id).map_err(e)? {
+            st.player.send(Cmd::Forget(id));
+            if delete_files {
+                let _ = std::fs::remove_file(&s.path);
+                if let Some(t) = &s.thumb {
+                    let _ = std::fs::remove_file(t);
+                }
+            }
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+#[tauri::command]
+pub fn import_folder(app: AppHandle, st: State<AppState>, path: String) -> R<usize> {
+    let root = PathBuf::from(&path);
+    if !root.is_dir() {
+        return Err("That folder doesn't exist".into());
+    }
+    let mut files = Vec::new();
+    walk(&root, 0, &mut files);
+    let db = st.db.lock().unwrap();
+    let mut added = 0;
+    for f in files {
+        let stem = f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        // "Artist - Title" is the most common naming scheme.
+        let (artist, title) = match stem.split_once(" - ") {
+            Some((a, t)) => (a.trim().to_string(), t.trim().to_string()),
+            None => (String::new(), stem.clone()),
+        };
+        if db.add_local_file(&f.to_string_lossy(), &title, &artist).map_err(e)?.is_some() {
+            added += 1;
+        }
+    }
+    drop(db);
+    ui::emit_ui(&app, "library-changed", ());
+    Ok(added)
+}
+
+fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            walk(&p, depth + 1, out);
+        } else if rr_core::util::is_audio(&p) {
+            out.push(p);
+        }
+    }
+}
+
+// ---------------- playback ----------------
+
+#[tauri::command]
+pub fn play_songs(st: State<AppState>, ids: Vec<i64>, start: usize) -> R<()> {
+    let songs = st.db.lock().unwrap().songs_by_ids(&ids).map_err(e)?;
+    st.player.send(Cmd::Load(songs, start));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn play_next(st: State<AppState>, id: i64) -> R<()> {
+    if let Some(s) = st.db.lock().unwrap().song(id).map_err(e)? {
+        st.player.send(Cmd::PlayNext(s));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn enqueue(st: State<AppState>, ids: Vec<i64>) -> R<()> {
+    let songs = st.db.lock().unwrap().songs_by_ids(&ids).map_err(e)?;
+    st.player.send(Cmd::Enqueue(songs));
+    Ok(())
+}
+
+/// One entry point for the transport controls.
+#[tauri::command]
+pub fn player_cmd(st: State<AppState>, action: String, value: Option<f64>) -> R<()> {
+    let v = value.unwrap_or(0.0);
+    let cmd = match action.as_str() {
+        "toggle" => Cmd::Toggle,
+        "play" => Cmd::Play,
+        "pause" => Cmd::Pause,
+        "next" => Cmd::Next,
+        "prev" => Cmd::Prev,
+        "stop" => Cmd::Stop,
+        "seek" => Cmd::Seek(v),
+        "jump" => Cmd::Jump(v as usize),
+        "volume" => {
+            st.settings.lock().unwrap().volume = v as f32;
+            st.save_settings();
+            Cmd::Volume(v as f32)
+        }
+        "shuffle" => {
+            st.settings.lock().unwrap().shuffle = v != 0.0;
+            st.save_settings();
+            Cmd::Shuffle(v != 0.0)
+        }
+        "repeat" => {
+            let r = match v as i64 {
+                1 => Repeat::All,
+                2 => Repeat::One,
+                _ => Repeat::Off,
+            };
+            st.settings.lock().unwrap().repeat = r.as_str().into();
+            st.save_settings();
+            Cmd::Repeat(r)
+        }
+        other => return Err(format!("unknown action {other}")),
+    };
+    st.player.send(cmd);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_player_state(st: State<AppState>) -> PlayerState {
+    st.player.state()
+}
+
+// ---------------- downloads ----------------
+
+#[tauri::command]
+pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist: bool) -> R<u64> {
+    let url = url.trim().to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("Paste a full link that starts with https://".into());
+    }
+    let job = st.next_job.fetch_add(1, Ordering::SeqCst);
+    let cancel = CancelHandle::default();
+    st.jobs.lock().unwrap().insert(job, cancel.clone());
+
+    std::thread::Builder::new()
+        .name(format!("rr-dl-{job}"))
+        .spawn(move || {
+            let st = app.state::<AppState>();
+            let emit = |ev: DlEvent| ui::emit_ui(&app, "download-event", ev);
+
+            // 1. Make sure yt-dlp (+ Deno) are installed.
+            let tools = {
+                let _g = st.tools_lock.lock().unwrap();
+                Tools::ensure(&st.paths.bin, &|msg, f| {
+                    emit(DlEvent::Status { job, msg: format!("{msg} {:.0}%", f * 100.0) })
+                })
+            };
+            let tools = match tools {
+                Ok(t) => t,
+                Err(err) => {
+                    emit(DlEvent::Done {
+                        job,
+                        ok: 0,
+                        failed: 0,
+                        cancelled: false,
+                        error: Some(format!("Couldn't set up the downloader (are you online?): {err:#}")),
+                        playlist_title: None,
+                    });
+                    st.jobs.lock().unwrap().remove(&job);
+                    return;
+                }
+            };
+
+            // 2. Download.
+            let out_dir = st.music_dir();
+            ui::allow_dir(&app, &out_dir);
+            let make_playlist = playlist && st.settings.lock().unwrap().playlist_from_download;
+            let added: RefCell<Vec<i64>> = RefCell::new(Vec::new());
+
+            let on_event = |ev: DlEvent| {
+                if let DlEvent::Done { playlist_title, .. } = &ev {
+                    // Turn a downloaded YouTube playlist into a local one (or
+                    // add new songs to it if it already exists — handy for syncing).
+                    let ids = added.borrow();
+                    if make_playlist && !ids.is_empty() {
+                        let name = playlist_title.clone().unwrap_or_else(|| "Downloaded playlist".into());
+                        let db = st.db.lock().unwrap();
+                        let pid = match db.find_playlist(&name) {
+                            Ok(Some(id)) => Some(id),
+                            _ => db.create_playlist(&name).ok(),
+                        };
+                        if let Some(pid) = pid {
+                            let _ = db.add_to_playlist(pid, &ids);
+                        }
+                    }
+                    ui::emit_ui(&app, "library-changed", ());
+                }
+                emit(ev);
+            };
+            let mut on_item = |meta: rr_core::DownloadedMeta| {
+                let res = st.db.lock().unwrap().upsert_downloaded(&meta);
+                if let Ok(id) = res {
+                    added.borrow_mut().push(id);
+                }
+                ui::emit_ui(&app, "library-changed", ());
+            };
+            downloader::run(Request { job, url: &url, playlist, out_dir: &out_dir }, &tools, &cancel, &on_event, &mut on_item);
+            st.jobs.lock().unwrap().remove(&job);
+        })
+        .map_err(e)?;
+    Ok(job)
+}
+
+#[tauri::command]
+pub fn cancel_download(st: State<AppState>, job: u64) {
+    if let Some(c) = st.jobs.lock().unwrap().get(&job) {
+        c.cancel();
+    }
+}
+
+#[tauri::command]
+pub async fn update_downloader(st: State<'_, AppState>) -> R<String> {
+    let bin = st.paths.bin.clone();
+    tauri::async_runtime::spawn_blocking(move || match Tools::installed(&bin) {
+        Some(t) => t.update_ytdlp().map_err(e),
+        None => Ok("The downloader will be installed the first time you download something.".into()),
+    })
+    .await
+    .map_err(e)?
+}
+
+/// Delete and re-fetch yt-dlp + Deno (fixes a corrupted install).
+#[tauri::command]
+pub async fn reinstall_downloader(st: State<'_, AppState>) -> R<String> {
+    let bin = st.paths.bin.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        Tools::remove(&bin);
+        Tools::ensure(&bin, &|_, _| {}).map(|_| "Downloader reinstalled.".to_string()).map_err(e)
+    })
+    .await
+    .map_err(e)?
+}
+
+// ---------------- settings & misc ----------------
+
+#[tauri::command]
+pub fn get_settings(st: State<AppState>) -> Settings {
+    st.settings.lock().unwrap().clone()
+}
+
+#[tauri::command]
+pub fn save_settings(app: AppHandle, st: State<AppState>, settings: Settings) -> R<()> {
+    let old = st.settings.lock().unwrap().clone();
+    *st.settings.lock().unwrap() = settings.clone();
+    st.save_settings();
+    if old.media_keys != settings.media_keys {
+        ui::set_media_keys(&app, settings.media_keys);
+    }
+    if old.mini_on_top != settings.mini_on_top {
+        ui::set_mini_on_top(&app, settings.mini_on_top);
+    }
+    if old.download_dir != settings.download_dir {
+        ui::allow_dir(&app, &st.music_dir());
+    }
+    ui::emit_ui(&app, "settings-changed", settings);
+    Ok(())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Info {
+    music_dir: String,
+    data_dir: String,
+    downloader_installed: bool,
+    version: String,
+}
+
+#[tauri::command]
+pub fn get_info(app: AppHandle, st: State<AppState>) -> Info {
+    Info {
+        music_dir: st.music_dir().to_string_lossy().into(),
+        data_dir: st.paths.data.to_string_lossy().into(),
+        downloader_installed: Tools::installed(&st.paths.bin).is_some(),
+        version: app.package_info().version.to_string(),
+    }
+}
+
+#[tauri::command]
+pub fn open_folder(app: AppHandle, st: State<AppState>, which: String) -> R<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = match which.as_str() {
+        "data" => st.paths.data.clone(),
+        _ => st.music_dir(),
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    app.opener().open_path(dir.to_string_lossy(), None::<&str>).map_err(e)
+}
+
+#[tauri::command]
+pub fn toggle_mini(app: AppHandle) {
+    ui::toggle_mini(&app);
+}
+
+#[tauri::command]
+pub fn open_main_window(app: AppHandle) {
+    ui::open_main(&app);
+}

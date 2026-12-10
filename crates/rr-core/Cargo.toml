@@ -1,0 +1,15 @@
+[package]
+name = "rr-core"
+description = "Platform-independent core of Rusty Record: library database, audio engine, downloader."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+ureq = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
