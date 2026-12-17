@@ -10,6 +10,7 @@ A tiny, offline-first music player for Windows. Paste a YouTube link (a song or 
 - **Playback**: shuffle, repeat (all/one), a play queue with "play next" and "add to queue", seek, volume and mute.
 - **Mini player** you can turn on and off that stays on top of other windows (button in the bottom right, or from the tray).
 - **Media keys** (play/pause, next, previous) work even while the window is closed.
+- **Windows media overlay**: the current song, artist and cover show in the volume flyout, quick settings and lock screen, with working play/pause, next and previous buttons, even while the window is closed.
 - **System tray** with play/pause, next, previous, open, mini player and quit.
 - **Customization**: dark/light theme, accent colour, download folder, and tray behaviour.
 - **Import** a folder of music you already have.
