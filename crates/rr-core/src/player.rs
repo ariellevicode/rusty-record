@@ -3,10 +3,19 @@
 //! The UI (if there is one) sends [`Cmd`]s and receives [`PlayerState`]
 //! snapshots through a callback. When nothing is playing for a while the
 //! audio device is released so the app idles at ~0% CPU.
+//!
+//! Transitions between songs:
+//! - Gapless: a few seconds before a song ends, the next one is decoded and
+//!   queued on the same sink, so rodio plays them back to back with no gap.
+//! - Crossfade (optional): the next song starts on a second sink, fading in
+//!   while the current one fades out. Only one extra decoder is ever open, and
+//!   only near the end of a song, to keep memory low.
 
 use crate::decode::FileSource;
 use crate::models::Song;
+use crate::track::{Track, TrackCtl};
 use crate::util::Rng;
+use rodio::source::SamplesConverter;
 use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -81,6 +90,8 @@ pub enum Cmd {
     Stop,
     /// Remove a song (e.g. deleted from the library) from the queue.
     Forget(i64),
+    /// Crossfade length in seconds between songs; 0 = off (gapless).
+    Crossfade(f32),
 }
 
 /// Handle to the audio thread. Cheap to clone.
@@ -148,6 +159,8 @@ fn guarded<T>(eng: &mut Engine, f: impl FnOnce(&mut Engine) -> T) -> Option<T> {
         Ok(v) => Some(v),
         Err(_) => {
             eng.sink = None;
+            eng.ctl = None;
+            eng.clear_transition();
             eng.playing = false;
             eng.error = Some("Something went wrong playing this song.".into());
             None
@@ -158,9 +171,82 @@ fn guarded<T>(eng: &mut Engine, f: impl FnOnce(&mut Engine) -> T) -> Option<T> {
 /// Release the audio device after this long without playback.
 const IDLE_RELEASE: Duration = Duration::from_secs(60);
 
+/// Open the next song's decoder this long before the current one ends
+/// (plus the crossfade length). Generous next to the 250 ms tick.
+const PRELOAD_LEAD: f64 = 8.0;
+
+/// Longest crossfade the engine accepts, in seconds.
+pub const MAX_CROSSFADE: f32 = 12.0;
+
+type Decoded = SamplesConverter<FileSource, f32>;
+
+/// What plays after the current song when it ends on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoNext {
+    /// Repeat-one: the same song again.
+    Same,
+    /// The song at this index of the current play order.
+    At(usize),
+    /// Wrap around with a fresh shuffle (repeat-all + shuffle).
+    Reshuffle,
+}
+
+/// Pure queue rule shared by preloading and the end-of-song fallback.
+fn auto_next(len: usize, cursor: usize, repeat: Repeat, shuffle: bool) -> Option<AutoNext> {
+    if len == 0 {
+        return None;
+    }
+    if repeat == Repeat::One {
+        return Some(AutoNext::Same);
+    }
+    if cursor + 1 < len {
+        return Some(AutoNext::At(cursor + 1));
+    }
+    match (repeat, shuffle) {
+        (Repeat::All, true) => Some(AutoNext::Reshuffle),
+        (Repeat::All, false) => Some(AutoNext::At(0)),
+        _ => None,
+    }
+}
+
+/// A fresh shuffled play order of `n` tracks. When `avoid_first` is given and
+/// there's a choice, that track isn't put first (no same song twice in a row
+/// when a shuffled queue wraps around).
+fn reshuffled(rng: &mut Rng, n: usize, avoid_first: Option<usize>) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    rng.shuffle(&mut order);
+    if n > 1 && avoid_first.is_some() && order.first().copied() == avoid_first {
+        let j = 1 + (rng.next_u64() % (n as u64 - 1)) as usize;
+        order.swap(0, j);
+    }
+    order
+}
+
+/// The next song, opened ahead of time.
+struct Upcoming {
+    /// Its index in the play order (after `new_order` is applied).
+    cursor: usize,
+    /// Play order to switch to when it starts (wrap-around reshuffle).
+    new_order: Option<Vec<usize>>,
+    song_id: i64,
+    duration: f64,
+    ctl: Arc<TrackCtl>,
+    /// Crossfade: the decoder waits here until the fade starts.
+    /// Gapless: `None`, it's already queued on the current sink.
+    held: Option<Decoded>,
+}
+
 struct Engine {
     stream: Option<(OutputStream, OutputStreamHandle)>,
     sink: Option<Sink>,
+    /// Control block of the track playing on `sink`.
+    ctl: Option<Arc<TrackCtl>>,
+    /// The previous song, still fading out during a crossfade.
+    fading: Option<Sink>,
+    upcoming: Option<Upcoming>,
+    /// The next song couldn't be opened; don't retry until something changes.
+    preload_failed: bool,
+    crossfade: f64,
     tracks: Vec<Song>,
     /// Play order: indexes into `tracks`.
     order: Vec<usize>,
@@ -183,6 +269,11 @@ impl Engine {
         Engine {
             stream: None,
             sink: None,
+            ctl: None,
+            fading: None,
+            upcoming: None,
+            preload_failed: false,
+            crossfade: 0.0,
             tracks: vec![],
             order: vec![],
             cursor: 0,
@@ -256,28 +347,46 @@ impl Engine {
         Ok(&self.stream.as_ref().unwrap().1)
     }
 
+    /// Open a song's decoder. Returns the source and the best known length.
+    fn open(song: &Song) -> Result<(Decoded, f64), String> {
+        std::fs::metadata(&song.path).map_err(|e| format!("Can't open \"{}\": {e}", song.title))?;
+        // Our own decoder: rodio's `Decoder::new` panics on every .m4a (see decode.rs).
+        let source = FileSource::open(Path::new(&song.path)).map_err(|e| format!("Can't play \"{}\": {e}", song.title))?;
+        // Prefer the length yt-dlp reported (exact); fall back to the decoder's estimate.
+        let duration = if song.duration > 0.0 {
+            song.duration
+        } else {
+            source.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0)
+        };
+        Ok((source.convert_samples(), duration))
+    }
+
+    /// Forget any song transition in progress (pre-opened next song, fading sink).
+    fn clear_transition(&mut self) {
+        self.upcoming = None;
+        self.fading = None;
+        self.preload_failed = false;
+    }
+
     /// (Re)load the current track into a fresh sink, starting at `start` seconds.
     fn load_current(&mut self, start: f64, autoplay: bool) {
         self.sink = None;
+        self.ctl = None;
+        self.clear_transition();
         self.error = None;
         let Some(song) = self.current().cloned() else {
             self.playing = false;
             return;
         };
-        let source = match FileSource::open(Path::new(&song.path)) {
-            Ok(d) => d,
+        let (source, duration) = match Self::open(&song) {
+            Ok(x) => x,
             Err(e) => {
-                self.error = Some(format!("Can't play \"{}\": {e}", song.title));
+                self.error = Some(e);
                 self.playing = false;
                 return;
             }
         };
-        // Prefer the length yt-dlp reported (exact); fall back to the decoder's estimate.
-        self.duration = if song.duration > 0.0 {
-            song.duration
-        } else {
-            source.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0)
-        };
+        self.duration = duration;
         let volume = self.volume;
         let handle = match self.ensure_stream() {
             Ok(h) => h.clone(),
@@ -296,7 +405,8 @@ impl Engine {
             }
         };
         sink.set_volume(volume * volume); // perceptual curve
-        sink.append(source);
+        let ctl = TrackCtl::new();
+        sink.append(Track::new(source, ctl.clone(), Duration::ZERO));
         if start > 0.5 {
             let _ = sink.try_seek(Duration::from_secs_f64(start));
         }
@@ -308,6 +418,145 @@ impl Engine {
         self.playing = autoplay;
         self.resume_at = start;
         self.sink = Some(sink);
+        self.ctl = Some(ctl);
+    }
+
+    /// Make the upcoming song the current one (it has started playing).
+    fn promote(&mut self, up: Upcoming) {
+        if let Some(order) = up.new_order {
+            self.order = order;
+            self.queue_version += 1;
+        }
+        self.cursor = up.cursor.min(self.order.len().saturating_sub(1));
+        self.duration = up.duration;
+        self.ctl = Some(up.ctl);
+        self.resume_at = 0.0;
+        self.error = None;
+        self.preload_failed = false;
+    }
+
+    /// Notice a gapless hand-over that already happened in the audio output,
+    /// and drop a crossfaded-out sink once it's silent. Returns true on change.
+    fn sync(&mut self) -> bool {
+        let mut changed = false;
+        if self.upcoming.as_ref().is_some_and(|u| u.held.is_none() && u.ctl.started()) {
+            let up = self.upcoming.take().unwrap();
+            self.promote(up);
+            changed = true;
+        }
+        if self.fading.as_ref().is_some_and(|f| f.empty()) {
+            self.fading = None;
+        }
+        changed
+    }
+
+    /// Throw away the pre-opened next song (the queue or settings changed).
+    fn drop_upcoming(&mut self) {
+        self.preload_failed = false;
+        let Some(up) = self.upcoming.take() else { return };
+        if up.held.is_none() && !up.ctl.cancel() {
+            // It slipped into playback just now: it's the current song.
+            self.promote(up);
+        }
+    }
+
+    /// Keep the pre-opened next song only if it's still the right one.
+    fn revalidate_upcoming(&mut self) {
+        let Some(up) = &self.upcoming else {
+            self.preload_failed = false;
+            return;
+        };
+        let still = match auto_next(self.order.len(), self.cursor, self.repeat, self.shuffle) {
+            Some(AutoNext::Same) => up.new_order.is_none() && up.cursor == self.cursor,
+            Some(AutoNext::At(i)) => up.new_order.is_none() && up.cursor == i,
+            Some(AutoNext::Reshuffle) => up.new_order.is_some(),
+            None => false,
+        };
+        let same_song = up.new_order.is_some()
+            || self.order.get(up.cursor).and_then(|t| self.tracks.get(*t)).map(|s| s.id) == Some(up.song_id);
+        if !(still && same_song) {
+            self.drop_upcoming();
+        }
+    }
+
+    /// Near the end of a song, open the next one: queue it on the same sink
+    /// (gapless) or keep it ready for a crossfade.
+    fn prepare_next(&mut self) {
+        if !self.playing || self.upcoming.is_some() || self.preload_failed || self.sink.is_none() {
+            return;
+        }
+        let remaining = self.duration - self.position();
+        if self.duration > 0.0 && remaining > PRELOAD_LEAD + self.crossfade {
+            return;
+        }
+        let Some(next) = auto_next(self.order.len(), self.cursor, self.repeat, self.shuffle) else { return };
+        let (cursor, new_order) = match next {
+            AutoNext::Same => (self.cursor, None),
+            AutoNext::At(i) => (i, None),
+            AutoNext::Reshuffle => {
+                let cur = self.order.get(self.cursor).copied();
+                (0, Some(reshuffled(&mut self.rng, self.tracks.len(), cur)))
+            }
+        };
+        let order = new_order.as_ref().unwrap_or(&self.order);
+        let Some(song) = order.get(cursor).and_then(|t| self.tracks.get(*t)).cloned() else { return };
+        let (source, duration) = match Self::open(&song) {
+            Ok(x) => x,
+            Err(_) => {
+                // Let the normal end-of-song path report the error.
+                self.preload_failed = true;
+                return;
+            }
+        };
+        let ctl = TrackCtl::new();
+        // Repeat-one loops seamlessly; crossfade needs both lengths to time it.
+        let crossfade = self.crossfade > 0.0 && next != AutoNext::Same && self.duration > 0.0 && duration > 0.0;
+        let held = if crossfade {
+            Some(source)
+        } else {
+            self.sink.as_ref().unwrap().append(Track::new(source, ctl.clone(), Duration::ZERO));
+            None
+        };
+        self.upcoming = Some(Upcoming { cursor, new_order, song_id: song.id, duration, ctl, held });
+    }
+
+    /// Start the crossfade once the current song is close enough to its end.
+    fn maybe_start_crossfade(&mut self) -> bool {
+        let Some(up) = &self.upcoming else { return false };
+        if up.held.is_none() || !self.playing {
+            return false;
+        }
+        let remaining = self.duration - self.position();
+        // Never let a fade take more than half of either song.
+        let len = self.crossfade.min(up.duration / 2.0).min(self.duration / 2.0);
+        if remaining > len {
+            return false;
+        }
+        let fade = Duration::from_secs_f64(remaining.max(0.05));
+        let mut up = self.upcoming.take().unwrap();
+        let source = up.held.take().unwrap();
+        let volume = self.volume;
+        let handle = match self.ensure_stream() {
+            Ok(h) => h.clone(),
+            Err(_) => return false,
+        };
+        let Ok(sink) = Sink::try_new(&handle) else {
+            // No second sink: fall back to a plain gapless hand-over.
+            if let Some(s) = &self.sink {
+                s.append(Track::new(source, up.ctl.clone(), Duration::ZERO));
+            }
+            self.upcoming = Some(up);
+            return false;
+        };
+        sink.set_volume(volume * volume);
+        sink.append(Track::new(source, up.ctl.clone(), fade));
+        sink.play();
+        if let Some(c) = &self.ctl {
+            c.fade_out(fade);
+        }
+        self.fading = self.sink.replace(sink);
+        self.promote(up);
+        true
     }
 
     fn advance(&mut self, by_user: bool) {
@@ -325,8 +574,8 @@ impl Engine {
         }
         // Reached the end of the queue: wrap around.
         if self.shuffle {
-            self.order = (0..self.tracks.len()).collect();
-            self.rng.shuffle(&mut self.order);
+            let cur = self.order.get(self.cursor).copied();
+            self.order = reshuffled(&mut self.rng, self.tracks.len(), cur);
             self.queue_version += 1;
         }
         self.cursor = 0;
@@ -336,12 +585,17 @@ impl Engine {
             self.load_current(0.0, false);
         } else {
             self.sink = None;
+            self.ctl = None;
+            self.clear_transition();
             self.playing = false;
             self.resume_at = 0.0;
         }
     }
 
     fn handle(&mut self, cmd: Cmd) {
+        // Catch up with a gapless hand-over first, so the command applies to
+        // the song that's actually playing.
+        self.sync();
         match cmd {
             Cmd::Load(songs, start) => {
                 if songs.is_empty() {
@@ -366,6 +620,7 @@ impl Engine {
                     self.load_current(0.0, true);
                 } else {
                     self.order.insert(self.cursor + 1, idx);
+                    self.revalidate_upcoming();
                 }
                 self.queue_version += 1;
             }
@@ -379,6 +634,8 @@ impl Engine {
                 if was_empty && !self.order.is_empty() {
                     self.cursor = 0;
                     self.load_current(0.0, true);
+                } else {
+                    self.revalidate_upcoming();
                 }
             }
             Cmd::Toggle => {
@@ -395,6 +652,9 @@ impl Engine {
                 match &self.sink {
                     Some(s) if !s.empty() => {
                         s.play();
+                        if let Some(f) = &self.fading {
+                            f.play();
+                        }
                         self.playing = true;
                     }
                     _ => {
@@ -407,6 +667,9 @@ impl Engine {
                 if let Some(s) = &self.sink {
                     s.pause();
                     self.resume_at = s.get_pos().as_secs_f64();
+                }
+                if let Some(f) = &self.fading {
+                    f.pause();
                 }
                 self.playing = false;
             }
@@ -428,6 +691,8 @@ impl Engine {
             }
             Cmd::Seek(secs) => {
                 let secs = secs.max(0.0);
+                // A seek ends any crossfade: the old song stops right away.
+                self.fading = None;
                 match &self.sink {
                     Some(s) if !s.empty() => {
                         if s.try_seek(Duration::from_secs_f64(secs)).is_err() {
@@ -440,7 +705,7 @@ impl Engine {
             }
             Cmd::Volume(v) => {
                 self.volume = v.clamp(0.0, 1.0);
-                if let Some(s) = &self.sink {
+                for s in self.sink.iter().chain(self.fading.iter()) {
                     s.set_volume(self.volume * self.volume);
                 }
             }
@@ -448,17 +713,33 @@ impl Engine {
                 if self.shuffle != on {
                     self.shuffle = on;
                     self.rebuild_order();
+                    self.revalidate_upcoming();
                 }
             }
-            Cmd::Repeat(r) => self.repeat = r,
+            Cmd::Repeat(r) => {
+                self.repeat = r;
+                self.revalidate_upcoming();
+            }
+            Cmd::Crossfade(secs) => {
+                let secs = if secs.is_finite() { secs.clamp(0.0, MAX_CROSSFADE) as f64 } else { 0.0 };
+                if secs != self.crossfade {
+                    self.crossfade = secs;
+                    // A pre-opened song was set up for the old mode.
+                    self.drop_upcoming();
+                }
+            }
             Cmd::Stop => {
                 self.sink = None;
+                self.ctl = None;
+                self.clear_transition();
                 self.playing = false;
                 self.resume_at = 0.0;
             }
             Cmd::Forget(id) => {
-                let cur_id = self.current().map(|s| s.id);
                 let Some(ti) = self.tracks.iter().position(|s| s.id == id) else { return };
+                // Track indexes shift below; re-open the next song afterwards.
+                self.drop_upcoming();
+                let cur_id = self.current().map(|s| s.id);
                 // Remove from order, then fix indexes above ti.
                 if let Some(oi) = self.order.iter().position(|i| *i == ti) {
                     self.order.remove(oi);
@@ -477,6 +758,8 @@ impl Engine {
                     if self.cursor >= self.order.len() {
                         self.cursor = 0;
                         self.sink = None;
+                        self.ctl = None;
+                        self.clear_transition();
                         self.playing = false;
                     } else {
                         let play = self.playing;
@@ -495,13 +778,16 @@ impl Engine {
     /// Periodic housekeeping. Returns true if the state changed.
     fn tick(&mut self) -> bool {
         if self.playing {
+            let mut changed = self.sync();
             if let Some(s) = &self.sink {
                 if s.empty() {
                     self.advance(false);
                     return true;
                 }
             }
-            return false;
+            changed |= self.maybe_start_crossfade();
+            self.prepare_next();
+            return changed;
         }
         // Not playing: release the audio device after a while (frees the
         // audio thread's mixer + device buffers; resumes transparently).
@@ -511,6 +797,8 @@ impl Engine {
                     self.resume_at = s.get_pos().as_secs_f64();
                 }
                 self.sink = None;
+                self.ctl = None;
+                self.clear_transition();
                 self.stream = None;
                 return false;
             }
@@ -518,5 +806,217 @@ impl Engine {
             self.idle_since = Some(Instant::now());
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rodio::buffer::SamplesBuffer;
+
+    fn song(id: i64) -> Song {
+        Song {
+            id,
+            yt_id: None,
+            title: format!("Song {id}"),
+            artist: String::new(),
+            duration: 100.0 + id as f64,
+            path: format!("/nowhere/{id}.mp3"),
+            thumb: None,
+            added_at: 0,
+        }
+    }
+
+    /// An engine with a queue but no audio device (none is opened by these tests).
+    fn engine(n: i64, cursor: usize) -> Engine {
+        let mut e = Engine::new(1.0, false, Repeat::Off);
+        e.tracks = (1..=n).map(song).collect();
+        e.order = (0..n as usize).collect();
+        e.cursor = cursor;
+        e
+    }
+
+    /// Pretend the next song was queued gaplessly on the current sink.
+    fn queue_gapless(e: &mut Engine, cursor: usize, new_order: Option<Vec<usize>>) -> Arc<TrackCtl> {
+        let order = new_order.as_ref().unwrap_or(&e.order);
+        let s = &e.tracks[order[cursor]];
+        let ctl = TrackCtl::new();
+        e.upcoming =
+            Some(Upcoming { cursor, new_order, song_id: s.id, duration: s.duration, ctl: ctl.clone(), held: None });
+        ctl
+    }
+
+    /// What the audio output does when it reaches a queued track.
+    fn start_playing(ctl: &Arc<TrackCtl>) {
+        let mut t = Track::new(SamplesBuffer::new(1, 100, vec![0.0f32; 4]), ctl.clone(), Duration::ZERO);
+        t.next();
+    }
+
+    #[test]
+    fn auto_next_follows_queue_rules() {
+        use AutoNext::*;
+        assert_eq!(auto_next(0, 0, Repeat::All, false), None);
+        assert_eq!(auto_next(3, 0, Repeat::Off, false), Some(At(1)));
+        assert_eq!(auto_next(3, 2, Repeat::Off, false), None);
+        assert_eq!(auto_next(3, 2, Repeat::All, false), Some(At(0)));
+        assert_eq!(auto_next(3, 2, Repeat::All, true), Some(Reshuffle));
+        assert_eq!(auto_next(3, 1, Repeat::One, true), Some(Same));
+        assert_eq!(auto_next(1, 0, Repeat::One, false), Some(Same));
+    }
+
+    #[test]
+    fn reshuffle_never_repeats_the_last_song_first() {
+        let mut rng = Rng::new();
+        for _ in 0..200 {
+            let o = reshuffled(&mut rng, 4, Some(2));
+            assert_ne!(o[0], 2);
+            let mut sorted = o.clone();
+            sorted.sort();
+            assert_eq!(sorted, vec![0, 1, 2, 3]);
+        }
+        assert_eq!(reshuffled(&mut rng, 1, Some(0)), vec![0]);
+    }
+
+    #[test]
+    fn gapless_hand_over_moves_to_the_next_song() {
+        let mut e = engine(3, 0);
+        let ctl = queue_gapless(&mut e, 1, None);
+        assert!(!e.sync(), "nothing happens until the output reaches it");
+        start_playing(&ctl);
+        assert!(e.sync());
+        assert_eq!(e.cursor, 1);
+        assert_eq!(e.current().unwrap().id, 2);
+        assert_eq!(e.duration, 102.0);
+        assert!(e.upcoming.is_none());
+        assert!(Arc::ptr_eq(e.ctl.as_ref().unwrap(), &ctl));
+    }
+
+    #[test]
+    fn wrap_around_reshuffle_is_applied_on_hand_over() {
+        let mut e = engine(3, 2);
+        let v = e.queue_version;
+        let ctl = queue_gapless(&mut e, 0, Some(vec![1, 2, 0]));
+        start_playing(&ctl);
+        e.sync();
+        assert_eq!(e.order, vec![1, 2, 0]);
+        assert_eq!(e.cursor, 0);
+        assert_eq!(e.current().unwrap().id, 2);
+        assert!(e.queue_version > v);
+    }
+
+    #[test]
+    fn changing_repeat_cancels_a_queued_song_that_no_longer_fits() {
+        let mut e = engine(3, 0);
+        let ctl = queue_gapless(&mut e, 1, None);
+        e.handle(Cmd::Repeat(Repeat::One));
+        assert!(e.upcoming.is_none());
+        assert!(!ctl.started());
+        // The queued source was cancelled: it produces no audio.
+        let t = Track::new(SamplesBuffer::new(1, 100, vec![1.0f32; 4]), ctl, Duration::ZERO);
+        assert_eq!(t.count(), 0);
+    }
+
+    #[test]
+    fn repeat_all_keeps_a_queued_next_song_mid_queue() {
+        let mut e = engine(3, 0);
+        let ctl = queue_gapless(&mut e, 1, None);
+        e.handle(Cmd::Repeat(Repeat::All));
+        assert!(e.upcoming.is_some(), "song 2 is still next");
+        assert!(!ctl.started());
+        assert!(ctl.cancel(), "and it was not cancelled");
+    }
+
+    #[test]
+    fn play_next_replaces_the_queued_song() {
+        let mut e = engine(3, 0);
+        let ctl = queue_gapless(&mut e, 1, None);
+        e.handle(Cmd::PlayNext(song(9)));
+        assert!(e.upcoming.is_none());
+        let t = Track::new(SamplesBuffer::new(1, 100, vec![1.0f32; 4]), ctl, Duration::ZERO);
+        assert_eq!(t.count(), 0, "old next song cancelled");
+    }
+
+    #[test]
+    fn enqueue_at_the_end_keeps_the_queued_song() {
+        let mut e = engine(3, 0);
+        queue_gapless(&mut e, 1, None);
+        e.handle(Cmd::Enqueue(vec![song(9)]));
+        assert!(e.upcoming.is_some());
+    }
+
+    #[test]
+    fn a_hand_over_that_already_happened_wins_over_a_command() {
+        let mut e = engine(3, 0);
+        let ctl = queue_gapless(&mut e, 1, None);
+        start_playing(&ctl);
+        // The output moved on before the engine noticed; Repeat One now
+        // applies to song 2, the one actually playing.
+        e.handle(Cmd::Repeat(Repeat::One));
+        assert_eq!(e.current().unwrap().id, 2);
+    }
+
+    #[test]
+    fn crossfade_setting_is_clamped_and_drops_the_queued_song() {
+        let mut e = engine(3, 0);
+        queue_gapless(&mut e, 1, None);
+        e.handle(Cmd::Crossfade(99.0));
+        assert_eq!(e.crossfade, MAX_CROSSFADE as f64);
+        assert!(e.upcoming.is_none());
+        e.handle(Cmd::Crossfade(f32::NAN));
+        assert_eq!(e.crossfade, 0.0);
+        e.handle(Cmd::Crossfade(-3.0));
+        assert_eq!(e.crossfade, 0.0);
+    }
+
+    #[test]
+    fn forgetting_a_song_drops_the_queued_one() {
+        let mut e = engine(3, 0);
+        queue_gapless(&mut e, 1, None);
+        e.handle(Cmd::Forget(3));
+        assert!(e.upcoming.is_none());
+        assert_eq!(e.order.len(), 2);
+    }
+
+    /// A 16-bit mono WAV file with `secs` seconds of a constant tone.
+    fn write_wav(path: &std::path::Path, rate: u32, secs: u32) {
+        let samples = rate * secs;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        b.extend_from_slice(&1u16.to_le_bytes()); // mono
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(samples * 2).to_le_bytes());
+        for _ in 0..samples {
+            b.extend_from_slice(&16384i16.to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn a_decoded_file_plays_through_a_fading_track() {
+        let dir = std::env::temp_dir().join(format!("rr-player-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tone.wav");
+        write_wav(&path, 1000, 2);
+        let mut s = song(1);
+        s.path = path.to_string_lossy().into_owned();
+        s.duration = 0.0; // use the decoder's length
+        let (source, duration) = Engine::open(&s).unwrap();
+        assert!((duration - 2.0).abs() < 0.01, "duration {duration}");
+        let out: Vec<f32> = Track::new(source, TrackCtl::new(), Duration::from_millis(500)).collect();
+        assert_eq!(out.len(), 2000);
+        assert_eq!(out[0], 0.0, "fades in from silence");
+        assert!((out[1999] - 0.5).abs() < 0.01, "full level after the fade");
+        std::fs::remove_dir_all(&dir).ok();
+
+        s.path = dir.join("missing.wav").to_string_lossy().into_owned();
+        assert!(Engine::open(&s).err().unwrap().starts_with("Can't open"));
     }
 }

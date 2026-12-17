@@ -477,6 +477,13 @@ function settingsView(): string {
           <button data-act="reset-accent">Reset</button></div></div>
       </div>
 
+      <div class="card"><h3>Playback</h3>
+        <div class="field"><div class="lbl">Crossfade<span class="hint">Fade each song into the next. When it's off, songs play back to back with no gap.</span></div>
+          <div class="val"><select data-set="crossfadeSecs" data-num>
+          ${[0, 2, 4, 6, 8, 10, 12].map((n) => `<option value="${n}" ${(s.crossfadeSecs ?? 0) === n ? "selected" : ""}>${n ? `${n} seconds` : "Off"}</option>`).join("")}
+          </select></div></div>
+      </div>
+
       <div class="card"><h3>Background &amp; memory</h3>
         ${chk("minimizeToTray", "Minimize to tray", "Minimizing closes the window completely and keeps only the music playing — uses the least RAM.")}
         ${chk("closeToTray", "Keep playing when closed", "Closing the window keeps music going in the tray. Use the tray icon → Quit to exit.")}
@@ -488,6 +495,7 @@ function settingsView(): string {
         <div class="field"><div class="lbl">Download folder<span class="hint path" title="${esc(S.info.musicDir)}">${esc(S.info.musicDir)}</span></div>
           <div class="val"><button data-act="pick-dir">Change…</button>${s.downloadDir ? `<button data-act="reset-dir">Default</button>` : ""}<button data-act="open-music">Open</button></div></div>
         ${chk("playlistFromDownload", "Make a playlist from playlist downloads", "Downloading a YouTube playlist also creates a matching playlist here.")}
+        ${chk("autoUpdateDownloader", "Keep the downloader up to date", "Before a download, checks once a day for a newer yt-dlp and updates it. Nothing runs in the background.")}
         <div class="field"><div class="lbl">Downloader (yt-dlp)<span class="hint">${S.info.downloaderInstalled ? "Installed. If downloads start failing, YouTube probably changed something — update it." : "Installed automatically the first time you download (~50 MB, one time)."}</span></div>
           <div class="val"><button data-act="update-dl" ${S.info.downloaderInstalled ? "" : "disabled"}>Update</button>
           <button data-act="reinstall-dl">Reinstall</button></div></div>
@@ -496,6 +504,12 @@ function settingsView(): string {
       <div class="card"><h3>Library</h3>
         <div class="field"><div class="lbl">Import a folder<span class="hint">Add music files you already have (mp3, m4a, flac, wav, ogg).</span></div>
           <div class="val"><button data-act="import">Import folder…</button></div></div>
+      </div>
+
+      <div class="card"><h3>Updates</h3>
+        ${chk("autoUpdate", "Check for updates automatically", "Looks for a new version shortly after the app starts and once a day, and asks before installing anything.")}
+        <div class="field"><div class="lbl">Check now<span class="hint">You're on version ${esc(S.info.version)}.</span></div>
+          <div class="val"><button data-act="check-update">Check now</button></div></div>
       </div>
 
       <div class="card"><h3>About</h3>
@@ -827,6 +841,14 @@ function wireEvents() {
         if (msg) toast(msg, 4000);
         return renderMain(true);
       }
+      case "check-update": {
+        const b = t.closest("button")!;
+        b.disabled = true;
+        b.textContent = "Checking…";
+        const msg = await safe(api.checkForUpdates());
+        if (msg) toast(msg, 4000);
+        return renderMain(true);
+      }
     }
   });
 
@@ -874,7 +896,10 @@ function wireEvents() {
       setTimeout(() => (S.seeking = false), 300);
     }
     const key = t.dataset.set as keyof Settings | undefined;
-    if (key) saveSettings({ [key]: t.type === "checkbox" ? t.checked : t.value } as Partial<Settings>);
+    if (key) {
+      const value = t.type === "checkbox" ? t.checked : "num" in t.dataset ? Number(t.value) : t.value;
+      saveSettings({ [key]: value } as Partial<Settings>);
+    }
   });
 
   app.addEventListener("keydown", (e) => {

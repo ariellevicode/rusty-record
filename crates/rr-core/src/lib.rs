@@ -10,6 +10,7 @@ pub mod models;
 pub mod player;
 pub mod settings;
 pub mod tools;
+mod track;
 pub mod util;
 
 pub use db::Db;

@@ -11,7 +11,8 @@ pub struct Settings {
     pub theme: String,
     /// CSS colour, e.g. "#e2703a"
     pub accent: String,
-    /// Where downloaded songs go. Empty = default (Music/Rusty Record).
+    /// Where downloaded songs go. Empty = default (a "Songs" folder next to the
+    /// app on Windows when that folder is writable, otherwise Music/Rusty Record).
     pub download_dir: String,
     /// Closing the window keeps music playing in the tray (window is destroyed to free RAM).
     pub close_to_tray: bool,
@@ -26,6 +27,12 @@ pub struct Settings {
     pub repeat: String,
     /// Automatically make a playlist when downloading a YouTube playlist.
     pub playlist_from_download: bool,
+    /// Before a download, check (at most once a day) for a newer yt-dlp and update it.
+    pub auto_update_downloader: bool,
+    /// Seconds songs fade into each other. 0 = off (songs play back to back, no gap).
+    pub crossfade_secs: u32,
+    /// Look for a new Rusty Record version at startup and once a day.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -42,6 +49,9 @@ impl Default for Settings {
             shuffle: false,
             repeat: "off".into(),
             playlist_from_download: true,
+            auto_update_downloader: true,
+            crossfade_secs: 0,
+            auto_update: true,
         }
     }
 }
@@ -68,5 +78,69 @@ impl Settings {
         } else {
             PathBuf::from(self.download_dir.trim())
         }
+    }
+}
+
+/// Name of the folder, next to the app's own files, that downloads go to by default.
+pub const APP_SONGS_DIR: &str = "Songs";
+
+/// Returns `dir` if it exists (or can be created) and the app can write files in it.
+/// Used to check that the folder next to the app is usable before making it the
+/// default; e.g. an install under Program Files is not writable without admin.
+pub fn usable_dir(dir: &Path) -> Option<PathBuf> {
+    std::fs::create_dir_all(dir).ok()?;
+    let probe = dir.join(".rusty-record-write-test");
+    std::fs::write(&probe, b"").ok()?;
+    let _ = std::fs::remove_file(&probe);
+    Some(dir.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rr-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn usable_dir_creates_and_accepts_writable_folder() {
+        let base = scratch("ok");
+        let songs = base.join(APP_SONGS_DIR);
+        assert_eq!(usable_dir(&songs), Some(songs.clone()));
+        assert!(songs.is_dir());
+        // The write test leaves nothing behind.
+        assert_eq!(std::fs::read_dir(&songs).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn usable_dir_rejects_folder_that_cannot_be_made() {
+        let base = scratch("bad");
+        let file = base.join("not-a-folder");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(usable_dir(&file.join(APP_SONGS_DIR)), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_setting_uses_default() {
+        let s = Settings::default();
+        assert_eq!(s.download_dir_or(Path::new("d")), PathBuf::from("d"));
+        let s = Settings { download_dir: " e ".into(), ..Settings::default() };
+        assert_eq!(s.download_dir_or(Path::new("d")), PathBuf::from("e"));
+    }
+
+    #[test]
+    fn crossfade_is_off_by_default_and_for_old_settings_files() {
+        assert_eq!(Settings::default().crossfade_secs, 0);
+        let old: Settings = serde_json::from_str(r#"{"volume":0.5,"theme":"light"}"#).unwrap();
+        assert_eq!(old.crossfade_secs, 0);
+        assert_eq!(old.theme, "light");
+        let on: Settings = serde_json::from_str(r#"{"crossfadeSecs":6}"#).unwrap();
+        assert_eq!(on.crossfade_secs, 6);
     }
 }

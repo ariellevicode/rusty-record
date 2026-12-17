@@ -47,6 +47,10 @@ export interface Settings {
   shuffle: boolean;
   repeat: Repeat;
   playlistFromDownload: boolean;
+  autoUpdateDownloader: boolean;
+  /** Seconds songs fade into each other; 0 = off (gapless). */
+  crossfadeSecs: number;
+  autoUpdate: boolean;
 }
 
 export interface Info {
@@ -96,6 +100,7 @@ export const api = {
   cancelDownload: (job: number) => invoke("cancel_download", { job }),
   updateDownloader: () => invoke<string>("update_downloader"),
   reinstallDownloader: () => invoke<string>("reinstall_downloader"),
+  checkForUpdates: () => invoke<string>("check_for_updates"),
 
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke("save_settings", { settings }),
