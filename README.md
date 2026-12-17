@@ -12,6 +12,7 @@ A tiny, offline-first music player for Windows. Paste a YouTube link (a song or 
 - **Media keys** (play/pause, next, previous) work even while the window is closed.
 - **System tray** with play/pause, next, previous, open, mini player and quit.
 - **Customization**: dark/light theme, accent colour, download folder, and tray behaviour.
+- **Songs live next to the app**: downloads go to a `Songs` folder inside the install folder (`%LOCALAPPDATA%\Rusty Record\Songs` for the normal installer). Uninstalling or updating leaves that folder alone. If the install folder isn't writable (e.g. the MSI under Program Files), downloads go to `Music\Rusty Record` instead. You can pick any other folder in Settings.
 - **Import** a folder of music you already have.
 - Search, multi-select (Ctrl/Shift-click, Ctrl+A), and keyboard shortcuts (Space, Ctrl+F, Enter, Delete, Ctrl+←/→).
 
