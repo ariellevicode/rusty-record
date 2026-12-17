@@ -62,6 +62,7 @@ pub fn run() {
                 Repeat::parse(&settings.repeat),
                 move |st| ui::on_player_change(&ui_handle, st),
             );
+            player.send(rr_core::player::Cmd::Crossfade(settings.crossfade_secs as f32));
 
             #[cfg(target_os = "android")]
             mobile::set_player(player.clone());

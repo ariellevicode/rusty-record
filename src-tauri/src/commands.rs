@@ -373,6 +373,9 @@ pub fn save_settings(app: AppHandle, st: State<AppState>, settings: Settings) ->
     if old.download_dir != settings.download_dir {
         ui::allow_dir(&app, &st.music_dir());
     }
+    if old.crossfade_secs != settings.crossfade_secs {
+        st.player.send(Cmd::Crossfade(settings.crossfade_secs as f32));
+    }
     ui::emit_ui(&app, "settings-changed", settings);
     Ok(())
 }
