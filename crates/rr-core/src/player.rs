@@ -4,12 +4,12 @@
 //! snapshots through a callback. When nothing is playing for a while the
 //! audio device is released so the app idles at ~0% CPU.
 
+use crate::decode::FileSource;
 use crate::models::Song;
 use crate::util::Rng;
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::BufReader;
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -108,17 +108,17 @@ impl Player {
                     let timeout = if eng.is_playing() { Duration::from_millis(250) } else { Duration::from_secs(5) };
                     let mut changed = match rx.recv_timeout(timeout) {
                         Ok(cmd) => {
-                            eng.handle(cmd);
+                            guarded(&mut eng, |e| e.handle(cmd));
                             // Drain anything else queued up so bursts (e.g. seek drags) are cheap.
                             while let Ok(cmd) = rx.try_recv() {
-                                eng.handle(cmd);
+                                guarded(&mut eng, |e| e.handle(cmd));
                             }
                             true
                         }
                         Err(RecvTimeoutError::Timeout) => false,
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
-                    changed |= eng.tick();
+                    changed |= guarded(&mut eng, |e| e.tick()).unwrap_or(true);
                     if changed || eng.is_playing() {
                         let snap = eng.snapshot();
                         if let Ok(mut s) = shared.lock() {
@@ -138,6 +138,20 @@ impl Player {
 
     pub fn state(&self) -> PlayerState {
         self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+/// Run engine code so that a bug (a panic) stops the current song with an
+/// error message instead of killing the audio thread or the whole app.
+fn guarded<T>(eng: &mut Engine, f: impl FnOnce(&mut Engine) -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *eng))) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            eng.sink = None;
+            eng.playing = false;
+            eng.error = Some("Something went wrong playing this song.".into());
+            None
+        }
     }
 }
 
@@ -250,15 +264,7 @@ impl Engine {
             self.playing = false;
             return;
         };
-        let file = match File::open(&song.path) {
-            Ok(f) => f,
-            Err(e) => {
-                self.error = Some(format!("Can't open \"{}\": {e}", song.title));
-                self.playing = false;
-                return;
-            }
-        };
-        let source = match Decoder::new(BufReader::new(file)) {
+        let source = match FileSource::open(Path::new(&song.path)) {
             Ok(d) => d,
             Err(e) => {
                 self.error = Some(format!("Can't play \"{}\": {e}", song.title));

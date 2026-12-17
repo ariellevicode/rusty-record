@@ -75,7 +75,11 @@ pub fn run(
 
     let mut cmd = quiet_command(&tools.ytdlp);
     cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
-    cmd.args(["--no-config", "--newline", "--no-colors", "--ignore-errors", "--no-mtime", "--no-part"]);
+    // No `--no-part`: with it yt-dlp can't tell a finished file from a half
+    // one, so songs that are already downloaded get fetched again. Without
+    // it they're skipped ("has already been downloaded") but still reported
+    // through `--print after_move`, so playlists keep them in order.
+    cmd.args(["--no-config", "--newline", "--no-colors", "--ignore-errors", "--no-mtime"]);
     if let Some(deno) = &tools.deno {
         cmd.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
     }

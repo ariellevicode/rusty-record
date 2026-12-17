@@ -12,5 +12,6 @@ license = "MIT"
 codegen-units = 1
 lto = true
 opt-level = "s"
-panic = "abort"
+# No panic = "abort": a bug in one thread (audio, a download) must not take
+# the whole app down. The audio thread catches panics and shows an error.
 strip = true

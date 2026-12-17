@@ -183,6 +183,18 @@ impl Db {
             .optional()?)
     }
 
+    /// Put the songs of a finished playlist download into the local playlist
+    /// called `name`, creating it if needed. Songs already in it keep their
+    /// place; new ones are appended in download order. Returns the playlist id.
+    pub fn add_downloaded_playlist(&self, name: &str, song_ids: &[i64]) -> Result<i64> {
+        let id = match self.find_playlist(name)? {
+            Some(id) => id,
+            None => self.create_playlist(name)?,
+        };
+        self.add_to_playlist(id, song_ids)?;
+        Ok(id)
+    }
+
     pub fn rename_playlist(&self, id: i64, name: &str) -> Result<()> {
         self.conn.execute("UPDATE playlists SET name = ?2 WHERE id = ?1", params![id, name])?;
         Ok(())
@@ -280,5 +292,34 @@ mod tests {
         assert_eq!(db.playlist_songs(p).unwrap().len(), 1, "cascade");
         assert!(db.add_local_file("/x.mp3", "x", "").unwrap().is_some());
         assert!(db.add_local_file("/x.mp3", "x", "").unwrap().is_none());
+    }
+
+    /// Downloading a playlist that has a song you already have: the song is
+    /// reused (no second copy in the library) and lands in the playlist in
+    /// the playlist's order.
+    #[test]
+    fn playlist_download_with_song_already_in_library() {
+        let db = Db::open_in_memory().unwrap();
+        let have = db.upsert_downloaded(&meta("b")).unwrap();
+
+        // yt-dlp reports every entry in playlist order, including the one
+        // that was already on disk.
+        let ids: Vec<i64> = ["a", "b", "c"].iter().map(|id| db.upsert_downloaded(&meta(id)).unwrap()).collect();
+        assert_eq!(ids[1], have, "existing song keeps its id");
+        assert_eq!(db.songs(None).unwrap().len(), 3, "no duplicate song");
+
+        let p = db.add_downloaded_playlist("My Mix", &ids).unwrap();
+        let order: Vec<i64> = db.playlist_songs(p).unwrap().iter().map(|s| s.id).collect();
+        assert_eq!(order, ids);
+
+        // Downloading the same playlist again later (now with a new song at
+        // the end) reuses the playlist and only appends what's new.
+        let d = db.upsert_downloaded(&meta("d")).unwrap();
+        let again = [ids[0], ids[1], ids[2], d];
+        assert_eq!(db.add_downloaded_playlist("My Mix", &again).unwrap(), p);
+        let order: Vec<i64> = db.playlist_songs(p).unwrap().iter().map(|s| s.id).collect();
+        assert_eq!(order, again.to_vec());
+        assert_eq!(db.playlists().unwrap().len(), 1);
+        assert_eq!(db.songs(None).unwrap().len(), 4);
     }
 }
