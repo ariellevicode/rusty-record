@@ -4,7 +4,7 @@ use crate::state::AppState;
 use crate::ui;
 use rr_core::downloader::{self, CancelHandle, DlEvent, Request};
 use rr_core::player::Cmd;
-use rr_core::tools::Tools;
+use rr_core::tools::{AutoUpdate, Tools};
 use rr_core::{Playlist, PlayerState, Repeat, Settings, Song};
 use serde::Serialize;
 use std::cell::RefCell;
@@ -226,12 +226,27 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
             let st = app.state::<AppState>();
             let emit = |ev: DlEvent| ui::emit_ui(&app, "download-event", ev);
 
-            // 1. Make sure yt-dlp (+ Deno) are installed.
+            // 1. Make sure yt-dlp (+ Deno) are installed, and (at most once a
+            //    day, only if no other download is using it) up to date.
             let tools = {
                 let _g = st.tools_lock.lock().unwrap();
-                Tools::ensure(&st.paths.bin, &|msg, f| {
+                let tools = Tools::ensure(&st.paths.bin, &|msg, f| {
                     emit(DlEvent::Status { job, msg: format!("{msg} {:.0}%", f * 100.0) })
-                })
+                });
+                if let Ok(t) = &tools {
+                    let auto = st.settings.lock().unwrap().auto_update_downloader;
+                    if auto && st.ytdlp_running.load(Ordering::SeqCst) == 0 {
+                        let res = t.auto_update_ytdlp(&st.paths.bin, &|| {
+                            emit(DlEvent::Status { job, msg: "Updating the downloader…".into() })
+                        });
+                        if let AutoUpdate::Failed(why) = res {
+                            eprintln!("yt-dlp auto-update skipped: {why}");
+                        }
+                    }
+                    // Counted while we still hold the lock (see AppState).
+                    st.ytdlp_running.fetch_add(1, Ordering::SeqCst);
+                }
+                tools
             };
             let tools = match tools {
                 Ok(t) => t,
@@ -283,6 +298,7 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
                 ui::emit_ui(&app, "library-changed", ());
             };
             downloader::run(Request { job, url: &url, playlist, out_dir: &out_dir }, &tools, &cancel, &on_event, &mut on_item);
+            st.ytdlp_running.fetch_sub(1, Ordering::SeqCst);
             st.jobs.lock().unwrap().remove(&job);
         })
         .map_err(e)?;
@@ -297,11 +313,17 @@ pub fn cancel_download(st: State<AppState>, job: u64) {
 }
 
 #[tauri::command]
-pub async fn update_downloader(st: State<'_, AppState>) -> R<String> {
-    let bin = st.paths.bin.clone();
-    tauri::async_runtime::spawn_blocking(move || match Tools::installed(&bin) {
-        Some(t) => t.update_ytdlp().map_err(e),
-        None => Ok("The downloader will be installed the first time you download something.".into()),
+pub async fn update_downloader(app: AppHandle) -> R<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app.state::<AppState>();
+        let _g = st.tools_lock.lock().unwrap();
+        if st.ytdlp_running.load(Ordering::SeqCst) > 0 {
+            return Err("A download is running. Update once it's finished.".to_string());
+        }
+        match Tools::installed(&st.paths.bin) {
+            Some(t) => t.update_ytdlp_now(&st.paths.bin).map_err(e),
+            None => Ok("The downloader will be installed the first time you download something.".into()),
+        }
     })
     .await
     .map_err(e)?

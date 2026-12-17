@@ -495,6 +495,7 @@ function settingsView(): string {
         <div class="field"><div class="lbl">Download folder<span class="hint path" title="${esc(S.info.musicDir)}">${esc(S.info.musicDir)}</span></div>
           <div class="val"><button data-act="pick-dir">Change…</button>${s.downloadDir ? `<button data-act="reset-dir">Default</button>` : ""}<button data-act="open-music">Open</button></div></div>
         ${chk("playlistFromDownload", "Make a playlist from playlist downloads", "Downloading a YouTube playlist also creates a matching playlist here.")}
+        ${chk("autoUpdateDownloader", "Keep the downloader up to date", "Before a download, checks once a day for a newer yt-dlp and updates it. Nothing runs in the background.")}
         <div class="field"><div class="lbl">Downloader (yt-dlp)<span class="hint">${S.info.downloaderInstalled ? "Installed. If downloads start failing, YouTube probably changed something — update it." : "Installed automatically the first time you download (~50 MB, one time)."}</span></div>
           <div class="val"><button data-act="update-dl" ${S.info.downloaderInstalled ? "" : "disabled"}>Update</button>
           <button data-act="reinstall-dl">Reinstall</button></div></div>

@@ -2,7 +2,7 @@ use rr_core::downloader::CancelHandle;
 use rr_core::{Db, Player, Settings};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
@@ -16,13 +16,32 @@ pub struct Paths {
 impl Paths {
     pub fn resolve(app: &AppHandle) -> Result<Paths, Box<dyn std::error::Error>> {
         let data = app.path().app_data_dir()?;
-        let default_music = app
-            .path()
-            .audio_dir()
-            .map(|d| d.join("Rusty Record"))
-            .unwrap_or_else(|_| data.join("music"));
+        let default_music = songs_next_to_app().unwrap_or_else(|| {
+            app.path()
+                .audio_dir()
+                .map(|d| d.join("Rusty Record"))
+                .unwrap_or_else(|_| data.join("music"))
+        });
         Ok(Paths { bin: data.join("bin"), settings: data.join("settings.json"), data, default_music })
     }
+}
+
+/// Default download folder on Windows: a "Songs" folder inside the app's install
+/// folder (per-user install: %LOCALAPPDATA%\Rusty Record\Songs). The NSIS
+/// uninstaller only deletes the files it installed and removes the install folder
+/// only if it is empty, so songs here survive uninstalls, reinstalls and updates.
+/// Falls back to Music\Rusty Record when the folder isn't writable (e.g. the
+/// MSI's per-machine install under Program Files). Debug builds keep the old
+/// default so `tauri dev` doesn't put songs inside `target/`.
+#[cfg(all(windows, not(debug_assertions)))]
+fn songs_next_to_app() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    rr_core::settings::usable_dir(&exe.parent()?.join(rr_core::settings::APP_SONGS_DIR))
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn songs_next_to_app() -> Option<PathBuf> {
+    None
 }
 
 pub struct AppState {
@@ -32,8 +51,11 @@ pub struct AppState {
     pub paths: Paths,
     pub jobs: Mutex<HashMap<u64, CancelHandle>>,
     pub next_job: AtomicU64,
-    /// Serializes first-run tool downloads.
+    /// Serializes first-run tool downloads and yt-dlp updates.
     pub tools_lock: Mutex<()>,
+    /// How many downloads are running yt-dlp right now. Changed only while
+    /// holding `tools_lock`, so an update never replaces a running yt-dlp.
+    pub ytdlp_running: AtomicUsize,
     /// Set right before we destroy the main window on minimize, so the
     /// resulting "last window closed" doesn't quit the app.
     pub hiding_to_tray: AtomicBool,
@@ -49,6 +71,7 @@ impl AppState {
             jobs: Mutex::new(HashMap::new()),
             next_job: AtomicU64::new(1),
             tools_lock: Mutex::new(()),
+            ytdlp_running: AtomicUsize::new(0),
             hiding_to_tray: AtomicBool::new(false),
         }
     }

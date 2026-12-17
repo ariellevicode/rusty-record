@@ -3,10 +3,82 @@
 //! data folder, so the installer stays tiny. They only run while downloading.
 
 use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Page that redirects to the newest yt-dlp release (`…/releases/tag/<version>`).
+const YTDLP_LATEST_PAGE: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest";
+/// Small file in the bin folder that remembers the last update check.
+const CHECK_FILE: &str = "ytdlp-check.json";
+/// Look for a newer yt-dlp at most this often.
+pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What the automatic yt-dlp check did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AutoUpdate {
+    /// Checked less than a day ago, nothing done.
+    NotDue,
+    UpToDate,
+    /// Updated to this version.
+    Updated(String),
+    /// Offline, GitHub unreachable or the update itself failed. Downloads go on
+    /// with the yt-dlp we have; we try again in a day.
+    Failed(String),
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CheckState {
+    /// Unix seconds of the last check.
+    last_check: u64,
+    /// yt-dlp version installed at the last check ("" = unknown).
+    version: String,
+}
+
+impl CheckState {
+    fn load(bin_dir: &Path) -> CheckState {
+        fs::read_to_string(bin_dir.join(CHECK_FILE))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self, bin_dir: &Path) {
+        if let Ok(json) = serde_json::to_string(self) {
+            let _ = fs::write(bin_dir.join(CHECK_FILE), json);
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Is a new check due? (Also true if the clock went backwards.)
+fn check_due(last_check: u64, now: u64) -> bool {
+    now < last_check || now - last_check >= CHECK_EVERY.as_secs()
+}
+
+/// Pull the version out of a GitHub release-tag URL, e.g.
+/// `https://github.com/yt-dlp/yt-dlp/releases/tag/2025.10.22` → `2025.10.22`.
+fn tag_from_location(location: &str) -> Option<String> {
+    let tag = location.split("/releases/tag/").nth(1)?;
+    let tag = tag.split(['?', '#', '/']).next()?.trim();
+    let ok = !tag.is_empty() && tag.len() <= 40 && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+    ok.then(|| tag.to_string())
+}
+
+/// Newest yt-dlp version on GitHub. One tiny request: we read the redirect
+/// target instead of downloading a page or calling the rate-limited API.
+fn latest_ytdlp_version() -> Result<String> {
+    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(8)).build();
+    let resp = agent.get(YTDLP_LATEST_PAGE).call().map_err(|e| anyhow!("{e}"))?;
+    let location = resp.header("location").ok_or_else(|| anyhow!("GitHub sent no release link"))?;
+    tag_from_location(location).ok_or_else(|| anyhow!("unexpected release link: {location}"))
+}
 
 #[derive(Debug, Clone)]
 pub struct Tools {
@@ -78,6 +150,8 @@ impl Tools {
             download(urls::YTDLP, &ytdlp, &|f| progress("Getting the downloader (yt-dlp, one time only)…", f))
                 .context("downloading yt-dlp")?;
             make_executable(&ytdlp)?;
+            // We just fetched the newest one, so no update check for a day.
+            CheckState { last_check: now_secs(), version: String::new() }.save(bin_dir);
         }
         let deno = bin_dir.join(urls::DENO_NAME);
         if !deno.is_file() {
@@ -107,7 +181,61 @@ impl Tools {
         }
     }
 
+    /// Installed yt-dlp version, e.g. "2025.10.22".
+    pub fn ytdlp_version(&self) -> Option<String> {
+        let out = quiet_command(&self.ytdlp).arg("--version").output().ok()?;
+        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !v.is_empty()).then_some(v)
+    }
+
+    /// Manual update from Settings: update, then remember the version so the
+    /// automatic check doesn't redo it today.
+    pub fn update_ytdlp_now(&self, bin_dir: &Path) -> Result<String> {
+        let msg = self.update_ytdlp()?;
+        CheckState { last_check: now_secs(), version: self.ytdlp_version().unwrap_or_default() }.save(bin_dir);
+        Ok(msg)
+    }
+
+    /// Keep yt-dlp current without the user noticing. At most once a day it
+    /// asks GitHub (one small request) for the newest version and, only if
+    /// that differs from ours, runs yt-dlp's own updater. Nothing runs in the
+    /// background: call it right before a download, while no yt-dlp is
+    /// running (replacing a running yt-dlp.exe fails on Windows).
+    /// `on_update` is called just before an actual update starts.
+    pub fn auto_update_ytdlp(&self, bin_dir: &Path, on_update: &dyn Fn()) -> AutoUpdate {
+        let mut state = CheckState::load(bin_dir);
+        let now = now_secs();
+        if !check_due(state.last_check, now) {
+            return AutoUpdate::NotDue;
+        }
+        // Count failed checks too, so being offline never slows every download.
+        state.last_check = now;
+        state.save(bin_dir);
+
+        let latest = match latest_ytdlp_version() {
+            Ok(v) => v,
+            Err(e) => return AutoUpdate::Failed(format!("{e:#}")),
+        };
+        if state.version != latest {
+            state.version = self.ytdlp_version().unwrap_or_default();
+        }
+        if state.version == latest {
+            state.save(bin_dir);
+            return AutoUpdate::UpToDate;
+        }
+        on_update();
+        let res = self.update_ytdlp();
+        state.version = self.ytdlp_version().unwrap_or_default();
+        state.save(bin_dir);
+        match res {
+            Ok(_) if state.version == latest => AutoUpdate::Updated(latest),
+            Ok(msg) => AutoUpdate::Failed(msg),
+            Err(e) => AutoUpdate::Failed(format!("{e:#}")),
+        }
+    }
+
     pub fn remove(bin_dir: &Path) {
+        let _ = fs::remove_file(bin_dir.join(CHECK_FILE));
         let _ = fs::remove_file(bin_dir.join(urls::YTDLP_NAME));
         let _ = fs::remove_file(bin_dir.join(urls::DENO_NAME));
     }
@@ -164,4 +292,41 @@ fn make_executable(_p: &Path) -> Result<()> {
         fs::set_permissions(_p, fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_tag_from_redirect() {
+        assert_eq!(
+            tag_from_location("https://github.com/yt-dlp/yt-dlp/releases/tag/2025.10.22").as_deref(),
+            Some("2025.10.22")
+        );
+        assert_eq!(tag_from_location("/yt-dlp/yt-dlp/releases/tag/2025.10.22?x=1").as_deref(), Some("2025.10.22"));
+        assert_eq!(tag_from_location("https://github.com/yt-dlp/yt-dlp/releases"), None);
+        assert_eq!(tag_from_location("https://github.com/x/releases/tag/a b"), None);
+        assert_eq!(tag_from_location("https://github.com/x/releases/tag/"), None);
+    }
+
+    #[test]
+    fn checks_once_a_day() {
+        let day = CHECK_EVERY.as_secs();
+        assert!(check_due(0, 1_700_000_000));
+        assert!(!check_due(1_700_000_000, 1_700_000_000 + day - 1));
+        assert!(check_due(1_700_000_000, 1_700_000_000 + day));
+        assert!(check_due(1_700_000_000, 1_600_000_000)); // clock went back
+    }
+
+    #[test]
+    fn check_state_round_trips() {
+        let dir = std::env::temp_dir().join(format!("rr-check-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(CheckState::load(&dir).last_check, 0);
+        CheckState { last_check: 42, version: "2025.10.22".into() }.save(&dir);
+        let s = CheckState::load(&dir);
+        assert_eq!((s.last_check, s.version.as_str()), (42, "2025.10.22"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
