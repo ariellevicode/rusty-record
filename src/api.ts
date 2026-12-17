@@ -103,6 +103,7 @@ export const api = {
   info: () => invoke<Info>("get_info"),
   openFolder: (which: "music" | "data") => invoke("open_folder", { which }),
   toggleMini: () => invoke("toggle_mini"),
+  takeSharedLink: () => invoke<string | null>("take_shared_link"),
   openMain: () => invoke("open_main_window"),
 };
 

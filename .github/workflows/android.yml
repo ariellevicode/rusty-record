@@ -1,38 +1,107 @@
 name: Android
 
+# Builds an installable APK (64-bit ARM phones, i.e. almost every phone from
+# the last ~8 years) on every push to main and every pull request.
+# Download it from the run's "rusty-record-android" artifact.
+#
+# Signing: if the repository has the secrets ANDROID_KEYSTORE_BASE64,
+# ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS, the APK is signed with that
+# key, so a new build installs over the old one. Without them each build gets a
+# fresh throwaway key, and Android only lets you install it after uninstalling
+# the previous build.
 on:
   push:
-    branches: [android]
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  scaffold:
-    name: Generate Android project
+  apk:
+    name: Android APK
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
+
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
-      - run: npm ci
-      - run: NDK_HOME="$ANDROID_NDK_LATEST_HOME" npx tauri android init --ci
-      - run: ls -R src-tauri/gen/android | head -100; echo NDK=$ANDROID_NDK_LATEST_HOME; ls $ANDROID_HOME/build-tools
-      - name: Commit generated project back to this branch
+          targets: aarch64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Build APK
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A src-tauri/gen/android
-          git status --short | head -80
-          git commit -m "Generate the Tauri Android project (tauri android init)"
-          git push
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          npx tauri android build --apk --target aarch64
+
+      - name: Sign APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          unsigned=$(find src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' | head -n1)
+          echo "Unsigned APK: $unsigned"
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            pass="$KEYSTORE_PASSWORD"; alias="$KEY_ALIAS"
+          else
+            echo "::notice::No signing secrets set, signing with a throwaway key (uninstall the old build before installing this one)."
+            pass=$(openssl rand -hex 16); alias=rusty-record
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -alias "$alias" -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$pass" -keypass "$pass" -dname "CN=Rusty Record" -noprompt
+          fi
+          mkdir -p dist-android
+          "$tools/zipalign" -p -f 4 "$unsigned" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/release.jks" --ks-key-alias "$alias" \
+            --ks-pass "pass:$pass" --key-pass "pass:$pass" \
+            --out dist-android/rusty-record.apk "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify dist-android/rusty-record.apk
+          rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Check APK contents
+        run: |
+          set -euo pipefail
+          apk=dist-android/rusty-record.apk
+          unzip -l "$apk" | grep 'lib/' || true
+          unzip -l "$apk" | grep -q 'lib/arm64-v8a/librusty_record_lib.so'
+          mkdir -p "$RUNNER_TEMP/apk" && unzip -q -o "$apk" 'lib/*' -d "$RUNNER_TEMP/apk"
+          readelf="$(ls "$ANDROID_NDK_LATEST_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf)"
+          needed=$("$readelf" -d "$RUNNER_TEMP/apk/lib/arm64-v8a/librusty_record_lib.so" | grep NEEDED || true)
+          echo "$needed"
+          # Every library the Rust code links against must be in the APK or part of Android.
+          for lib in $(echo "$needed" | sed -n 's/.*\[\(.*\)\].*/\1/p'); do
+            case "$lib" in
+              libc.so|libm.so|libdl.so|liblog.so|libandroid.so|libOpenSLES.so|libaaudio.so|libmediandk.so|libz.so) ;;
+              *) test -f "$RUNNER_TEMP/apk/lib/arm64-v8a/$lib" || { echo "::error::$lib is missing from the APK"; exit 1; } ;;
+            esac
+          done
+          ls -lh "$apk"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusty-record-android
+          path: dist-android/rusty-record.apk
+          if-no-files-found: error

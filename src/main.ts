@@ -5,6 +5,9 @@ import type { DlEvent, Info, Playlist, PlayerState, Settings, Song } from "./api
 import { icon } from "./icons";
 
 const IS_MINI = location.hash === "#mini";
+/** The Android app: one full-screen window, touch instead of a mouse. */
+const IS_PHONE = /Android/i.test(navigator.userAgent);
+if (IS_PHONE) document.documentElement.classList.add("phone");
 const $ = <T extends HTMLElement = HTMLElement>(sel: string, root: ParentNode = document) =>
   root.querySelector(sel) as T;
 
@@ -147,6 +150,7 @@ async function main() {
 
   $("#app").innerHTML = `
     <div class="app">
+      ${IS_PHONE ? `<button class="icon drawer-btn" data-act="drawer" title="Menu">${icon("menu")}</button><div class="scrim" data-act="drawer"></div>` : ""}
       <aside class="side"></aside>
       <main class="main"></main>
       <footer class="bar"></footer>
@@ -187,6 +191,24 @@ async function main() {
     S.settings = ev.payload;
     applyTheme(S.settings);
   });
+
+  if (IS_PHONE) {
+    // A link shared from YouTube (Share → Rusty Record) opens the Download page.
+    const openShared = async () => {
+      const url = await api.takeSharedLink().catch(() => null);
+      if (!url) return;
+      S.view = { kind: "downloads" };
+      renderSide();
+      await renderMain();
+      const inp = document.getElementById("url") as HTMLInputElement | null;
+      if (inp) {
+        inp.value = url;
+        $("#dl-btns").innerHTML = dlButtons(url);
+      }
+    };
+    await listen("shared-link", openShared);
+    openShared();
+  }
 }
 
 async function reloadLibrary() {
@@ -223,6 +245,7 @@ function renderSide() {
 
 function go(view: View) {
   S.view = view;
+  $(".app").classList.remove("drawer-open");
   S.sel.clear();
   S.anchor = -1;
   renderSide();
@@ -316,7 +339,7 @@ function songRows(list: Song[], draggableReorder: boolean): string {
     list
       .map(
         (s, i) => `
-      <div class="row ${S.sel.has(i) ? "sel" : ""}" data-i="${i}" draggable="true" ${draggableReorder ? 'data-reorder="1"' : ""}>
+      <div class="row ${S.sel.has(i) ? "sel" : ""}" data-i="${i}" draggable="${IS_PHONE ? "false" : "true"}" ${draggableReorder ? 'data-reorder="1"' : ""}>
         <span class="n">${i + 1}</span>
         <span class="c" ${coverStyle(s)}></span>
         <span class="t" title="${esc(s.title)}">${esc(s.title)}</span>
@@ -462,8 +485,8 @@ function onDownloadEvent(ev: DlEvent) {
 
 function settingsView(): string {
   const s = S.settings;
-  const chk = (key: keyof Settings, label: string, hint: string) => `
-    <div class="field"><div class="lbl">${label}<span class="hint">${hint}</span></div>
+  const chk = (key: keyof Settings, label: string, hint: string, cls = "") => `
+    <div class="field ${cls}"><div class="lbl">${label}<span class="hint">${hint}</span></div>
       <div class="val"><input type="checkbox" data-set="${key}" ${s[key] ? "checked" : ""} /></div></div>`;
   return `
     <div class="head"><div><h1>Settings</h1></div></div>
@@ -477,7 +500,7 @@ function settingsView(): string {
           <button data-act="reset-accent">Reset</button></div></div>
       </div>
 
-      <div class="card"><h3>Background &amp; memory</h3>
+      <div class="card desk"><h3>Background &amp; memory</h3>
         ${chk("minimizeToTray", "Minimize to tray", "Minimizing closes the window completely and keeps only the music playing — uses the least RAM.")}
         ${chk("closeToTray", "Keep playing when closed", "Closing the window keeps music going in the tray. Use the tray icon → Quit to exit.")}
         ${chk("mediaKeys", "Media keys", "Use the keyboard's play/pause, next and previous keys.")}
@@ -486,22 +509,22 @@ function settingsView(): string {
 
       <div class="card"><h3>Downloads</h3>
         <div class="field"><div class="lbl">Download folder<span class="hint path" title="${esc(S.info.musicDir)}">${esc(S.info.musicDir)}</span></div>
-          <div class="val"><button data-act="pick-dir">Change…</button>${s.downloadDir ? `<button data-act="reset-dir">Default</button>` : ""}<button data-act="open-music">Open</button></div></div>
+          <div class="val desk"><button data-act="pick-dir">Change…</button>${s.downloadDir ? `<button data-act="reset-dir">Default</button>` : ""}<button data-act="open-music">Open</button></div></div>
         ${chk("playlistFromDownload", "Make a playlist from playlist downloads", "Downloading a YouTube playlist also creates a matching playlist here.")}
-        ${chk("autoUpdateDownloader", "Keep the downloader up to date", "Before a download, checks once a day for a newer yt-dlp and updates it. Nothing runs in the background.")}
-        <div class="field"><div class="lbl">Downloader (yt-dlp)<span class="hint">${S.info.downloaderInstalled ? "Installed. If downloads start failing, YouTube probably changed something — update it." : "Installed automatically the first time you download (~50 MB, one time)."}</span></div>
+        ${chk("autoUpdateDownloader", "Keep the downloader up to date", "Before a download, checks once a day for a newer yt-dlp and updates it. Nothing runs in the background.", "desk")}
+        <div class="field desk"><div class="lbl">Downloader (yt-dlp)<span class="hint">${S.info.downloaderInstalled ? "Installed. If downloads start failing, YouTube probably changed something — update it." : "Installed automatically the first time you download (~50 MB, one time)."}</span></div>
           <div class="val"><button data-act="update-dl" ${S.info.downloaderInstalled ? "" : "disabled"}>Update</button>
           <button data-act="reinstall-dl">Reinstall</button></div></div>
       </div>
 
-      <div class="card"><h3>Library</h3>
+      <div class="card desk"><h3>Library</h3>
         <div class="field"><div class="lbl">Import a folder<span class="hint">Add music files you already have (mp3, m4a, flac, wav, ogg).</span></div>
           <div class="val"><button data-act="import">Import folder…</button></div></div>
       </div>
 
       <div class="card"><h3>About</h3>
         <div class="field"><div class="lbl">Rusty Record ${esc(S.info.version)}<span class="hint">Downloading from YouTube is against YouTube's Terms of Service. Only download things for your own personal listening.</span></div>
-          <div class="val"><button data-act="open-data">Data folder</button></div></div>
+          <div class="val desk"><button data-act="open-data">Data folder</button></div></div>
       </div>
     </div>`;
 }
@@ -733,6 +756,8 @@ function wireEvents() {
     const row = t.closest<HTMLElement>(".row[data-i]");
     if (row) {
       const i = Number(row.dataset.i);
+      // Phones: tap plays, long-press opens the menu.
+      if (IS_PHONE) return playFromList(i);
       if (e.shiftKey && S.anchor >= 0) {
         S.sel.clear();
         for (let k = Math.min(S.anchor, i); k <= Math.max(S.anchor, i); k++) S.sel.add(k);
@@ -769,6 +794,8 @@ function wireEvents() {
 
     const act = t.closest<HTMLElement>("[data-act]")?.dataset.act;
     switch (act) {
+      case "drawer":
+        return app.classList.toggle("drawer-open");
       case "new-playlist":
         return newPlaylist();
       case "play-all":

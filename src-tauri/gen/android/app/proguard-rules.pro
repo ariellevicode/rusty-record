@@ -19,3 +19,16 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# ---- Rusty Record ----
+# Classes Tauri and Rust (JNI) look up by name.
+-keep class com.rustyrecord.app.** { *; }
+# NewPipe Extractor (see its README) and its JavaScript engine.
+-keep class org.schabi.newpipe.extractor.** { *; }
+-keep class org.mozilla.javascript.** { *; }
+-keep class org.mozilla.classfile.ClassFileWriter
+-dontwarn org.mozilla.javascript.tools.**
+-dontwarn java.beans.**
+-dontwarn javax.script.**
+-dontwarn com.google.re2j.**
+-dontwarn org.jsoup.**

@@ -1,0 +1,385 @@
+//! Downloads for platforms where yt-dlp can't run as a separate program
+//! (Android). A platform [`Resolver`] turns a link into direct audio stream
+//! URLs (on Android: NewPipe Extractor, in Kotlin); this module does the rest
+//! in Rust: the HTTP download with progress and cancelling, the cover image,
+//! and the library metadata. It reports the same [`DlEvent`]s as the yt-dlp
+//! path, so the UI doesn't care which one ran.
+
+use crate::downloader::{friendly_error, CancelHandle, DlEvent, Request};
+use crate::models::DownloadedMeta;
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+/// One video found behind a link.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+/// What a link points to: one video, or every video of a playlist.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Listing {
+    /// Set for playlists.
+    pub title: Option<String>,
+    pub entries: Vec<Entry>,
+}
+
+/// A downloadable audio stream for one video.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Stream {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub artist: String,
+    #[serde(default)]
+    pub duration: f64,
+    pub audio_url: String,
+    /// File extension, e.g. "m4a".
+    pub ext: String,
+    /// Extra HTTP headers the stream URL needs (e.g. a matching User-Agent).
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    pub thumb_url: Option<String>,
+    /// Size in bytes if the extractor knows it.
+    pub content_length: Option<u64>,
+}
+
+/// Turns links into streams. Implemented per platform.
+pub trait Resolver {
+    fn list(&self, url: &str, playlist: bool) -> Result<Listing>;
+    fn stream(&self, url: &str) -> Result<Stream>;
+}
+
+/// YouTube throttles big single requests, so download in pieces this big.
+const CHUNK: u64 = 10 * 1024 * 1024;
+
+/// Run a download to completion. Blocking — call from a worker thread.
+pub fn run(
+    req: Request,
+    resolver: &dyn Resolver,
+    cancel: &CancelHandle,
+    on_event: &dyn Fn(DlEvent),
+    on_item: &mut dyn FnMut(DownloadedMeta),
+) {
+    let job = req.job;
+    let done = |ok, failed, error: Option<String>, playlist_title: Option<String>| {
+        on_event(DlEvent::Done { job, ok, failed, cancelled: cancel.is_cancelled(), error, playlist_title })
+    };
+    if let Err(e) = fs::create_dir_all(req.out_dir) {
+        return done(0, 0, Some(format!("Can't create folder: {e}")), None);
+    }
+
+    on_event(DlEvent::Status { job, msg: "Looking up the link…".into() });
+    let listing = match resolver.list(req.url, req.playlist) {
+        Ok(l) if l.entries.is_empty() => return done(0, 0, Some("Nothing to download at that link.".into()), l.title),
+        Ok(l) => l,
+        Err(e) => return done(0, 0, Some(friendly_error(&format!("{e:#}"))), None),
+    };
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(30))
+        .build();
+    let count = listing.entries.len() as u32;
+    let (mut ok, mut failed) = (0u32, 0u32);
+    let mut last_error: Option<String> = None;
+
+    for (i, entry) in listing.entries.iter().enumerate() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let index = i as u32 + 1;
+        on_event(DlEvent::Progress { job, title: entry.title.clone(), index, count, percent: 0.0 });
+        let res = resolver.stream(&entry.url).and_then(|s| {
+            let mut last_emit = Instant::now();
+            let path = fetch_audio(&agent, &s, req.out_dir, cancel, &mut |f| {
+                if last_emit.elapsed() >= Duration::from_millis(150) {
+                    last_emit = Instant::now();
+                    on_event(DlEvent::Progress { job, title: s.title.clone(), index, count, percent: f * 100.0 });
+                }
+            })?;
+            let thumb = s.thumb_url.as_deref().and_then(|u| fetch_thumb(&agent, u, req.out_dir, &s.id).ok());
+            Ok((s, path, thumb))
+        });
+        match res {
+            Ok((s, path, thumb)) => {
+                let title = s.title.clone();
+                on_item(DownloadedMeta {
+                    id: s.id,
+                    title: s.title,
+                    artist: s.artist.trim_end_matches(" - Topic").to_string(),
+                    duration: s.duration,
+                    filepath: path,
+                    thumb,
+                    playlist_title: listing.title.clone(),
+                });
+                ok += 1;
+                on_event(DlEvent::Item { job, title });
+            }
+            Err(_) if cancel.is_cancelled() => break,
+            Err(e) => {
+                failed += 1;
+                last_error = Some(friendly_error(&format!("{e:#}")));
+            }
+        }
+    }
+    let error = if ok == 0 && !cancel.is_cancelled() { last_error } else { None };
+    done(ok, failed, error, listing.title)
+}
+
+/// Download the audio to `<out_dir>/<id>.<ext>`, skipping it if it's already
+/// there. Returns the file path.
+fn fetch_audio(
+    agent: &ureq::Agent,
+    s: &Stream,
+    out_dir: &Path,
+    cancel: &CancelHandle,
+    progress: &mut dyn FnMut(f32),
+) -> Result<String> {
+    let ext = if s.ext.is_empty() { "m4a" } else { s.ext.as_str() };
+    let dest = out_dir.join(format!("{}.{ext}", safe_name(&s.id)));
+    if dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        progress(1.0);
+        return Ok(dest.to_string_lossy().into());
+    }
+    let tmp = dest.with_extension(format!("{ext}.part"));
+    let res = download_ranged(agent, &s.audio_url, &s.headers, s.content_length, &tmp, cancel, progress);
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, &dest).context("saving the song")?;
+    Ok(dest.to_string_lossy().into())
+}
+
+/// GET `url` into `dest` in [`CHUNK`]-sized `Range` requests.
+pub fn download_ranged(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(String, String)],
+    known_total: Option<u64>,
+    dest: &Path,
+    cancel: &CancelHandle,
+    progress: &mut dyn FnMut(f32),
+) -> Result<()> {
+    let mut file = fs::File::create(dest)?;
+    let mut done: u64 = 0;
+    let mut total = known_total.filter(|t| *t > 0);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            bail!("cancelled");
+        }
+        let end = done + CHUNK - 1;
+        let mut r = agent.get(url).set("Range", &format!("bytes={done}-{end}"));
+        for (k, v) in headers {
+            r = r.set(k, v);
+        }
+        let resp = match r.call() {
+            Ok(resp) => resp,
+            // Asked for bytes past the end: we already have everything.
+            Err(ureq::Error::Status(416, _)) if done > 0 => break,
+            Err(ureq::Error::Status(code, _)) => return Err(anyhow!("the server refused the download (HTTP {code})")),
+            Err(e) => return Err(anyhow!("network error: {e}")),
+        };
+        let whole_file = resp.status() == 200; // server ignored Range
+        if let Some(t) = resp.header("Content-Range").and_then(parse_content_range_total) {
+            total = Some(t);
+        } else if whole_file {
+            total = resp.header("Content-Length").and_then(|v| v.parse().ok()).or(total);
+        }
+        let mut reader = resp.into_reader();
+        let mut got: u64 = 0;
+        loop {
+            if cancel.is_cancelled() {
+                bail!("cancelled");
+            }
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            got += n as u64;
+            done += n as u64;
+            if let Some(t) = total {
+                progress((done as f32 / t as f32).min(1.0));
+            }
+        }
+        let finished = match total {
+            _ if whole_file || got == 0 => true,
+            Some(t) => done >= t,
+            None => got < CHUNK,
+        };
+        if finished {
+            break;
+        }
+    }
+    file.flush()?;
+    if done == 0 {
+        bail!("the download was empty");
+    }
+    if let Some(t) = total {
+        if done < t {
+            bail!("the download stopped early ({done} of {t} bytes)");
+        }
+    }
+    progress(1.0);
+    Ok(())
+}
+
+/// `bytes 0-99/1234` → 1234
+fn parse_content_range_total(v: &str) -> Option<u64> {
+    v.rsplit('/').next()?.trim().parse().ok()
+}
+
+fn fetch_thumb(agent: &ureq::Agent, url: &str, out_dir: &Path, id: &str) -> Result<String> {
+    let resp = agent.get(url).call().map_err(|e| anyhow!("{e}"))?;
+    let ext = match resp.content_type() {
+        "image/webp" => "webp",
+        "image/png" => "png",
+        _ => "jpg",
+    };
+    let mut bytes = Vec::new();
+    resp.into_reader().take(8 * 1024 * 1024).read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        bail!("empty image");
+    }
+    let path = out_dir.join(format!("{}.{ext}", safe_name(id)));
+    fs::write(&path, bytes)?;
+    Ok(path.to_string_lossy().into())
+}
+
+/// Video ids are `[A-Za-z0-9_-]`, but never trust them as file names.
+fn safe_name(id: &str) -> String {
+    id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    /// Tiny HTTP server that serves `body` honouring `Range: bytes=a-b`.
+    fn serve(body: Vec<u8>) -> (String, std::thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut requests = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut range = None;
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                if first.starts_with("GET /quit") {
+                    break;
+                }
+                loop {
+                    let mut l = String::new();
+                    reader.read_line(&mut l).unwrap();
+                    if l.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = l.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                        let (a, b) = v.trim().split_once('-').unwrap();
+                        range = Some((a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap()));
+                    }
+                }
+                requests += 1;
+                let (a, b) = range.unwrap();
+                if a >= body.len() {
+                    write!(stream, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n").unwrap();
+                    continue;
+                }
+                let b = b.min(body.len() - 1);
+                let part = &body[a..=b];
+                write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nContent-Type: audio/mp4\r\n\r\n",
+                    body.len(),
+                    part.len()
+                )
+                .unwrap();
+                stream.write_all(part).unwrap();
+            }
+            requests
+        });
+        (format!("http://{addr}"), h)
+    }
+
+    struct Fake(String);
+    impl Resolver for Fake {
+        fn list(&self, url: &str, _playlist: bool) -> Result<Listing> {
+            Ok(Listing {
+                title: Some("Mix".into()),
+                entries: vec![Entry { url: url.into(), title: "Song".into() }, Entry { url: "bad".into(), title: "Gone".into() }],
+            })
+        }
+        fn stream(&self, url: &str) -> Result<Stream> {
+            if url == "bad" {
+                bail!("Video unavailable");
+            }
+            Ok(Stream {
+                id: "abc-_1".into(),
+                title: "Song".into(),
+                artist: "Band - Topic".into(),
+                duration: 3.0,
+                audio_url: format!("{}/audio", self.0),
+                ext: "m4a".into(),
+                headers: vec![("User-Agent".into(), "test".into())],
+                thumb_url: None,
+                content_length: None,
+            })
+        }
+    }
+
+    #[test]
+    fn downloads_in_chunks_and_reports() {
+        // 2.5 chunks, so three ranged requests.
+        let body: Vec<u8> = (0..(CHUNK * 5 / 2)).map(|i| (i % 251) as u8).collect();
+        let (base, server) = serve(body.clone());
+        let dir = std::env::temp_dir().join(format!("rr-direct-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let events = Mutex::new(Vec::new());
+        let mut items = Vec::new();
+        run(
+            Request { job: 7, url: "https://youtube.com/playlist?list=PLx", playlist: true, out_dir: &dir },
+            &Fake(base.clone()),
+            &CancelHandle::default(),
+            &|e| events.lock().unwrap().push(e),
+            &mut |m| items.push(m),
+        );
+        let _ = ureq::get(&format!("{base}/quit")).call();
+        assert_eq!(server.join().unwrap(), 3);
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].artist, "Band");
+        assert_eq!(items[0].playlist_title.as_deref(), Some("Mix"));
+        assert_eq!(fs::read(&items[0].filepath).unwrap(), body);
+        let events = events.into_inner().unwrap();
+        match events.last().unwrap() {
+            DlEvent::Done { ok, failed, error, .. } => assert_eq!((*ok, *failed, error.is_none()), (1, 1, true)),
+            e => panic!("unexpected {e:?}"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn content_range() {
+        assert_eq!(parse_content_range_total("bytes 0-99/1234"), Some(1234));
+        assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
+        assert_eq!(safe_name("a/../b"), "a____b");
+    }
+}

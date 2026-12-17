@@ -186,7 +186,7 @@ fn parse_progress(line: &str) -> Option<(String, u32, u32, f32)> {
     Some((title, index, count, percent))
 }
 
-fn friendly_error(e: &str) -> String {
+pub(crate) fn friendly_error(e: &str) -> String {
     let lower = e.to_lowercase();
     if lower.contains("private video") || lower.contains("sign in") {
         format!("This video/playlist needs a sign-in or is private. ({e})")

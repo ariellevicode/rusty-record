@@ -37,24 +37,27 @@ pub fn on_player_change(app: &AppHandle, st: &PlayerState) {
             let _ = tray.set_tooltip(Some(tip));
         }
     }
+    #[cfg(target_os = "android")]
+    crate::mobile::on_player_change(st);
     emit_ui(app, "player-state", st.clone());
 }
 
 pub fn open_main(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        #[cfg(desktop)]
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
         return;
     }
-    let _ = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("Rusty Record")
-        .inner_size(1100.0, 700.0)
-        .min_inner_size(760.0, 500.0)
-        .center()
-        .build();
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()));
+    // Phones have one full-screen window; sizes only matter on desktop.
+    #[cfg(desktop)]
+    let builder = builder.title("Rusty Record").inner_size(1100.0, 700.0).min_inner_size(760.0, 500.0).center();
+    let _ = builder.build();
 }
 
+#[cfg(desktop)]
 pub fn toggle_mini(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("mini") {
         let _ = w.destroy();
@@ -72,10 +75,17 @@ pub fn toggle_mini(app: &AppHandle) {
 }
 
 pub fn set_mini_on_top(app: &AppHandle, on: bool) {
+    #[cfg(desktop)]
     if let Some(w) = app.get_webview_window("mini") {
         let _ = w.set_always_on_top(on);
     }
+    #[cfg(not(desktop))]
+    let _ = (app, on);
 }
+
+/// No mini player on phones.
+#[cfg(not(desktop))]
+pub fn toggle_mini(_app: &AppHandle) {}
 
 /// Minimize → tray: destroy the main webview to give its RAM back.
 pub fn on_window_event(window: &Window, event: &WindowEvent) {
