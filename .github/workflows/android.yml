@@ -5,6 +5,9 @@ on:
     branches: [android]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   scaffold:
     name: Generate Android project
@@ -25,8 +28,11 @@ jobs:
       - run: npm ci
       - run: NDK_HOME="$ANDROID_NDK_LATEST_HOME" npx tauri android init --ci
       - run: ls -R src-tauri/gen/android | head -100; echo NDK=$ANDROID_NDK_LATEST_HOME; ls $ANDROID_HOME/build-tools
-      - uses: actions/upload-artifact@v4
-        with:
-          name: gen-android
-          path: src-tauri/gen/android
-          include-hidden-files: true
+      - name: Commit generated project back to this branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A src-tauri/gen/android
+          git status --short | head -80
+          git commit -m "Generate the Tauri Android project (tauri android init)"
+          git push
