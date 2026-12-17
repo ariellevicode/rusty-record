@@ -16,13 +16,32 @@ pub struct Paths {
 impl Paths {
     pub fn resolve(app: &AppHandle) -> Result<Paths, Box<dyn std::error::Error>> {
         let data = app.path().app_data_dir()?;
-        let default_music = app
-            .path()
-            .audio_dir()
-            .map(|d| d.join("Rusty Record"))
-            .unwrap_or_else(|_| data.join("music"));
+        let default_music = songs_next_to_app().unwrap_or_else(|| {
+            app.path()
+                .audio_dir()
+                .map(|d| d.join("Rusty Record"))
+                .unwrap_or_else(|_| data.join("music"))
+        });
         Ok(Paths { bin: data.join("bin"), settings: data.join("settings.json"), data, default_music })
     }
+}
+
+/// Default download folder on Windows: a "Songs" folder inside the app's install
+/// folder (per-user install: %LOCALAPPDATA%\Rusty Record\Songs). The NSIS
+/// uninstaller only deletes the files it installed and removes the install folder
+/// only if it is empty, so songs here survive uninstalls, reinstalls and updates.
+/// Falls back to Music\Rusty Record when the folder isn't writable (e.g. the
+/// MSI's per-machine install under Program Files). Debug builds keep the old
+/// default so `tauri dev` doesn't put songs inside `target/`.
+#[cfg(all(windows, not(debug_assertions)))]
+fn songs_next_to_app() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    rr_core::settings::usable_dir(&exe.parent()?.join(rr_core::settings::APP_SONGS_DIR))
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
+fn songs_next_to_app() -> Option<PathBuf> {
+    None
 }
 
 pub struct AppState {
