@@ -15,3 +15,10 @@ rodio = { version = "0.20", default-features = false, features = ["symphonia-all
 symphonia = { version = "0.5.4", default-features = false, features = ["aac", "flac", "isomp4", "mp3", "vorbis", "wav", "pcm", "adpcm"] }
 ureq = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Stopping yt-dlp together with everything it starts (see proc.rs).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

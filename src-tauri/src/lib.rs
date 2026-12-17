@@ -90,6 +90,7 @@ pub fn run() {
             commands::get_player_state,
             commands::start_download,
             commands::cancel_download,
+            commands::get_downloads,
             commands::get_settings,
             commands::save_settings,
             commands::get_info,
@@ -104,6 +105,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Rusty Record")
         .run(|app, event| {
+            if let RunEvent::Exit = event {
+                // Quitting mid-download must not leave yt-dlp or Deno running.
+                app.state::<AppState>().cancel_all_downloads();
+            }
             if let RunEvent::ExitRequested { code, api, .. } = event {
                 // `code == None` means "the last window closed", not "Quit".
                 if code.is_none() {

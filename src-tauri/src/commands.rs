@@ -1,6 +1,6 @@
 //! Commands callable from the UI (`invoke("name", {...})`).
 
-use crate::state::AppState;
+use crate::state::{AppState, Job};
 use crate::ui;
 use rr_core::downloader::{self, CancelHandle, DlEvent, Request};
 use rr_core::player::Cmd;
@@ -218,13 +218,16 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
     }
     let job = st.next_job.fetch_add(1, Ordering::SeqCst);
     let cancel = CancelHandle::default();
-    st.jobs.lock().unwrap().insert(job, cancel.clone());
+    st.jobs.lock().unwrap().insert(job, Job { job, url: url.clone(), ok: 0, last: None, cancel: cancel.clone() });
 
     std::thread::Builder::new()
         .name(format!("rr-dl-{job}"))
         .spawn(move || {
             let st = app.state::<AppState>();
-            let emit = |ev: DlEvent| ui::emit_ui(&app, "download-event", ev);
+            let emit = |ev: DlEvent| {
+                st.note_download(job, &ev);
+                ui::emit_ui(&app, "download-event", ev);
+            };
 
             // 1. Make sure yt-dlp (+ Deno) are installed, and (at most once a
             //    day, only if no other download is using it) up to date.
@@ -302,9 +305,17 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
 
 #[tauri::command]
 pub fn cancel_download(st: State<AppState>, job: u64) {
-    if let Some(c) = st.jobs.lock().unwrap().get(&job) {
-        c.cancel();
+    if let Some(j) = st.jobs.lock().unwrap().get(&job) {
+        j.cancel.cancel();
     }
+}
+
+/// Downloads still running, so a newly opened window can show them.
+#[tauri::command]
+pub fn get_downloads(st: State<AppState>) -> Vec<Job> {
+    let mut jobs: Vec<Job> = st.jobs.lock().unwrap().values().cloned().collect();
+    jobs.sort_by_key(|j| j.job);
+    jobs
 }
 
 #[tauri::command]
