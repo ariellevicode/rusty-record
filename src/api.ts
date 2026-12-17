@@ -47,6 +47,7 @@ export interface Settings {
   shuffle: boolean;
   repeat: Repeat;
   playlistFromDownload: boolean;
+  autoUpdateDownloader: boolean;
 }
 
 export interface Info {
