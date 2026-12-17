@@ -1,0 +1,34 @@
+name: Android
+
+on:
+  push:
+    branches: [android]
+  workflow_dispatch:
+
+jobs:
+  scaffold:
+    name: Generate Android project
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - run: npm ci
+      - run: npx tauri android init --ci
+        env:
+          NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+      - run: ls -R src-tauri/gen/android | head -100; echo NDK=$ANDROID_NDK_LATEST_HOME; ls $ANDROID_HOME/build-tools
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gen-android
+          path: src-tauri/gen/android
+          include-hidden-files: true
