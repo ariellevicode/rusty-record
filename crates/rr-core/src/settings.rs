@@ -29,6 +29,8 @@ pub struct Settings {
     pub playlist_from_download: bool,
     /// Before a download, check (at most once a day) for a newer yt-dlp and update it.
     pub auto_update_downloader: bool,
+    /// Seconds songs fade into each other. 0 = off (songs play back to back, no gap).
+    pub crossfade_secs: u32,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             repeat: "off".into(),
             playlist_from_download: true,
             auto_update_downloader: true,
+            crossfade_secs: 0,
         }
     }
 }
@@ -126,5 +129,15 @@ mod tests {
         assert_eq!(s.download_dir_or(Path::new("d")), PathBuf::from("d"));
         let s = Settings { download_dir: " e ".into(), ..Settings::default() };
         assert_eq!(s.download_dir_or(Path::new("d")), PathBuf::from("e"));
+    }
+
+    #[test]
+    fn crossfade_is_off_by_default_and_for_old_settings_files() {
+        assert_eq!(Settings::default().crossfade_secs, 0);
+        let old: Settings = serde_json::from_str(r#"{"volume":0.5,"theme":"light"}"#).unwrap();
+        assert_eq!(old.crossfade_secs, 0);
+        assert_eq!(old.theme, "light");
+        let on: Settings = serde_json::from_str(r#"{"crossfadeSecs":6}"#).unwrap();
+        assert_eq!(on.crossfade_secs, 6);
     }
 }
