@@ -56,6 +56,7 @@ pub fn run() {
                 Repeat::parse(&settings.repeat),
                 move |st| ui::on_player_change(&ui_handle, st),
             );
+            player.send(rr_core::player::Cmd::Crossfade(settings.crossfade_secs as f32));
 
             app.manage(AppState::new(db, player, settings.clone(), paths));
 

@@ -48,6 +48,8 @@ export interface Settings {
   repeat: Repeat;
   playlistFromDownload: boolean;
   autoUpdateDownloader: boolean;
+  /** Seconds songs fade into each other; 0 = off (gapless). */
+  crossfadeSecs: number;
 }
 
 export interface Info {
