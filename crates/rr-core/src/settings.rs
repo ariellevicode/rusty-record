@@ -26,6 +26,8 @@ pub struct Settings {
     pub repeat: String,
     /// Automatically make a playlist when downloading a YouTube playlist.
     pub playlist_from_download: bool,
+    /// Seconds songs fade into each other. 0 = off (songs play back to back, no gap).
+    pub crossfade_secs: u32,
 }
 
 impl Default for Settings {
@@ -42,6 +44,7 @@ impl Default for Settings {
             shuffle: false,
             repeat: "off".into(),
             playlist_from_download: true,
+            crossfade_secs: 0,
         }
     }
 }
@@ -68,5 +71,20 @@ impl Settings {
         } else {
             PathBuf::from(self.download_dir.trim())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crossfade_is_off_by_default_and_for_old_settings_files() {
+        assert_eq!(Settings::default().crossfade_secs, 0);
+        let old: Settings = serde_json::from_str(r#"{"volume":0.5,"theme":"light"}"#).unwrap();
+        assert_eq!(old.crossfade_secs, 0);
+        assert_eq!(old.theme, "light");
+        let on: Settings = serde_json::from_str(r#"{"crossfadeSecs":6}"#).unwrap();
+        assert_eq!(on.crossfade_secs, 6);
     }
 }

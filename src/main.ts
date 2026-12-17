@@ -477,6 +477,13 @@ function settingsView(): string {
           <button data-act="reset-accent">Reset</button></div></div>
       </div>
 
+      <div class="card"><h3>Playback</h3>
+        <div class="field"><div class="lbl">Crossfade<span class="hint">Fade each song into the next. When it's off, songs play back to back with no gap.</span></div>
+          <div class="val"><select data-set="crossfadeSecs" data-num>
+          ${[0, 2, 4, 6, 8, 10, 12].map((n) => `<option value="${n}" ${(s.crossfadeSecs ?? 0) === n ? "selected" : ""}>${n ? `${n} seconds` : "Off"}</option>`).join("")}
+          </select></div></div>
+      </div>
+
       <div class="card"><h3>Background &amp; memory</h3>
         ${chk("minimizeToTray", "Minimize to tray", "Minimizing closes the window completely and keeps only the music playing — uses the least RAM.")}
         ${chk("closeToTray", "Keep playing when closed", "Closing the window keeps music going in the tray. Use the tray icon → Quit to exit.")}
@@ -874,7 +881,10 @@ function wireEvents() {
       setTimeout(() => (S.seeking = false), 300);
     }
     const key = t.dataset.set as keyof Settings | undefined;
-    if (key) saveSettings({ [key]: t.type === "checkbox" ? t.checked : t.value } as Partial<Settings>);
+    if (key) {
+      const value = t.type === "checkbox" ? t.checked : "num" in t.dataset ? Number(t.value) : t.value;
+      saveSettings({ [key]: value } as Partial<Settings>);
+    }
   });
 
   app.addEventListener("keydown", (e) => {
