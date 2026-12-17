@@ -8,6 +8,8 @@
 mod commands;
 mod state;
 mod ui;
+#[cfg(desktop)]
+mod updater;
 
 use rr_core::{Db, Player, Repeat, Settings};
 use state::{AppState, Paths};
@@ -21,6 +23,7 @@ pub fn run() {
     {
         // Must be the first plugin: a second launch just re-opens the window.
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| ui::open_main(app)));
+        builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     }
 
     builder
@@ -62,6 +65,7 @@ pub fn run() {
             {
                 ui::setup_tray(&handle)?;
                 ui::setup_media_keys(&handle, settings.media_keys)?;
+                updater::spawn_background_checks(&handle);
             }
             ui::open_main(&handle);
             Ok(())
@@ -91,6 +95,7 @@ pub fn run() {
             commands::get_info,
             commands::import_folder,
             commands::update_downloader,
+            commands::check_for_updates,
             commands::reinstall_downloader,
             commands::open_folder,
             commands::toggle_mini,

@@ -4,3 +4,8 @@ target/
 src-tauri/gen/
 *.log
 .DS_Store
+
+# Updater signing keys never go in the repo
+*.key
+# CI release staging
+release/

@@ -341,6 +341,20 @@ pub async fn reinstall_downloader(st: State<'_, AppState>) -> R<String> {
     .map_err(e)?
 }
 
+/// "Check now" in Settings. Asks before installing anything.
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> R<String> {
+    #[cfg(desktop)]
+    {
+        crate::updater::check_and_prompt(&app, true).await
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Err("Updates come through the app store on this device.".into())
+    }
+}
+
 // ---------------- settings & misc ----------------
 
 #[tauri::command]
