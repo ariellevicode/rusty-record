@@ -36,11 +36,11 @@ jobs:
       - name: Test core
         run: cargo test -p rr-core
 
-      # Signed updater files (.sig) are only made when the signing key secret
-      # exists. Pull requests and forks without it still build an installer.
-      # A release (v* tag) refuses to build without it, because the in-app
-      # updater can't install unsigned versions.
+      # Signed updater files (.sig) and latest.json are only made when the
+      # TAURI_SIGNING_PRIVATE_KEY secret exists. Without it everything still
+      # builds and releases, just without auto-update support for that version.
       - name: Build installer
+        id: build
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -48,13 +48,12 @@ jobs:
         run: |
           if [ -n "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             npm run tauri build -- --config src-tauri/tauri.updater.conf.json
-          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            echo "::error::The TAURI_SIGNING_PRIVATE_KEY secret is missing, so this release can't be signed for the auto-updater."
-            exit 1
+            echo "signed=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::No TAURI_SIGNING_PRIVATE_KEY secret, so building without updater signatures."
+            echo "::warning::No TAURI_SIGNING_PRIVATE_KEY secret, so this build isn't signed for the auto-updater (see README > Auto-update signing key)."
             unset TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
             npm run tauri build
+            echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Upload installer
@@ -67,8 +66,17 @@ jobs:
           if-no-files-found: error
 
       - name: Prepare release files and latest.json
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && steps.build.outputs.signed == 'true'
         run: node scripts/make-latest-json.mjs target/release/bundle "${{ github.ref_name }}" "${{ github.repository }}" release
+
+      - name: Prepare release files (unsigned, no auto-update)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.build.outputs.signed != 'true'
+        shell: bash
+        run: |
+          mkdir -p release
+          for f in target/release/bundle/nsis/*-setup.exe target/release/bundle/msi/*.msi; do
+            cp "$f" "release/$(basename "$f" | tr ' ' '-')"
+          done
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')

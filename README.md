@@ -91,7 +91,7 @@ The updater only installs files signed with your key, so nobody else can push an
    - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: the password you picked
 3. Put the contents of `rusty-record.key.pub` in `src-tauri/tauri.conf.json` as `plugins.updater.pubkey`. The public key is safe to commit.
 
-Without the secret, pull-request builds still work (just unsigned), but a release tag stops with an error.
+Until the secret is there, builds and releases still work, but they are unsigned and come without `latest.json`, so the app won't see them as updates. Once the secret is added, a release also needs the real public key in `tauri.conf.json`, or CI stops with a message saying so.
 
 ## License
 
