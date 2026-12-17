@@ -3383,12 +3383,14 @@ name = "rr-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "rodio",
  "rusqlite",
  "serde",
  "serde_json",
  "symphonia",
  "ureq",
+ "windows-sys 0.59.0",
  "zip 2.6.1",
 ]
 

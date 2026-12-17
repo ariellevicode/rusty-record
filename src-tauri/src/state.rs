@@ -1,8 +1,9 @@
-use rr_core::downloader::CancelHandle;
+use rr_core::downloader::{CancelHandle, DlEvent};
 use rr_core::{Db, Player, Settings};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use serde::Serialize;
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
@@ -44,12 +45,29 @@ fn songs_next_to_app() -> Option<PathBuf> {
     None
 }
 
+/// A running download. Kept here (not only in the UI) because minimizing
+/// destroys the window: when it opens again, it asks for these so the
+/// download still shows and can be cancelled.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub job: u64,
+    pub url: String,
+    /// Songs finished so far.
+    pub ok: u32,
+    /// Latest status or progress, for the UI to show.
+    pub last: Option<DlEvent>,
+    #[serde(skip)]
+    pub cancel: CancelHandle,
+}
+
 pub struct AppState {
     pub db: Mutex<Db>,
     pub player: Player,
     pub settings: Mutex<Settings>,
     pub paths: Paths,
-    pub jobs: Mutex<HashMap<u64, CancelHandle>>,
+    /// Running downloads.
+    pub jobs: Mutex<HashMap<u64, Job>>,
     pub next_job: AtomicU64,
     /// Serializes first-run tool downloads and yt-dlp updates.
     pub tools_lock: Mutex<()>,
@@ -73,6 +91,24 @@ impl AppState {
             tools_lock: Mutex::new(()),
             ytdlp_running: AtomicUsize::new(0),
             hiding_to_tray: AtomicBool::new(false),
+        }
+    }
+
+    /// Remember what a running download last reported.
+    pub fn note_download(&self, job: u64, ev: &DlEvent) {
+        if let Some(j) = self.jobs.lock().unwrap().get_mut(&job) {
+            match ev {
+                DlEvent::Status { .. } | DlEvent::Progress { .. } => j.last = Some(ev.clone()),
+                DlEvent::Item { .. } => j.ok += 1,
+                DlEvent::Done { .. } => {}
+            }
+        }
+    }
+
+    /// Stop every download, with the yt-dlp and Deno processes behind it.
+    pub fn cancel_all_downloads(&self) {
+        for j in self.jobs.lock().unwrap().values() {
+            j.cancel.cancel();
         }
     }
 

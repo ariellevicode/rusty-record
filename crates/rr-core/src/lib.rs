@@ -8,6 +8,7 @@ pub mod decode;
 pub mod downloader;
 pub mod models;
 pub mod player;
+pub mod proc;
 pub mod settings;
 pub mod tools;
 mod track;

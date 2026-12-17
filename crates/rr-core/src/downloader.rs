@@ -4,12 +4,14 @@
 //! re-encoding is needed (faster, smaller install, no quality loss).
 
 use crate::models::DownloadedMeta;
+use crate::proc::ProcessTree;
 use crate::tools::{quiet_command, Tools};
 use serde::Serialize;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -25,7 +27,8 @@ pub enum DlEvent {
 /// Lets another thread cancel a running download.
 #[derive(Clone, Default)]
 pub struct CancelHandle {
-    child: Arc<Mutex<Option<Child>>>,
+    /// yt-dlp and whatever it started (Deno). Stopped as a whole.
+    child: Arc<Mutex<Option<ProcessTree>>>,
     cancelled: Arc<Mutex<bool>>,
 }
 
@@ -33,7 +36,7 @@ impl CancelHandle {
     pub fn cancel(&self) {
         *self.cancelled.lock().unwrap() = true;
         if let Some(c) = self.child.lock().unwrap().as_mut() {
-            let _ = c.kill();
+            c.kill();
         }
     }
     pub fn is_cancelled(&self) -> bool {
@@ -99,16 +102,38 @@ pub fn run(
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
 
     on_event(DlEvent::Status { job, msg: "Looking up the link…".into() });
-    let mut child = match cmd.spawn() {
+    let mut child = match ProcessTree::spawn(&mut cmd) {
         Ok(c) => c,
         Err(e) => {
             on_event(DlEvent::Done { job, ok, failed, cancelled: false, error: Some(format!("Couldn't start yt-dlp: {e}")), playlist_title });
             return;
         }
     };
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
+    let stdout = child.child_mut().stdout.take().unwrap();
+    let stderr = child.child_mut().stderr.take().unwrap();
     *cancel.child.lock().unwrap() = Some(child);
+    if cancel.is_cancelled() {
+        // Cancelled while yt-dlp was starting.
+        cancel.cancel();
+    }
+
+    // When yt-dlp exits, end anything it left behind (a Deno still running
+    // would also keep our pipes open, so the loop below would never finish).
+    let watched = cancel.child.clone();
+    let watcher = std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let mut guard = watched.lock().unwrap();
+        match guard.as_mut() {
+            Some(tree) => match tree.try_wait() {
+                Ok(None) => {}
+                _ => {
+                    tree.kill();
+                    return;
+                }
+            },
+            None => return,
+        }
+    });
 
     // yt-dlp may write progress to stdout or stderr depending on version and
     // flags, so read both and merge them into one stream of lines.
@@ -156,7 +181,13 @@ pub fn run(
     let _ = t_out.join();
     let _ = t_err.join();
 
-    let status = cancel.child.lock().unwrap().take().map(|mut c| c.wait());
+    let tree = cancel.child.lock().unwrap().take();
+    let status = tree.map(|mut c| {
+        let s = c.wait();
+        drop(c); // ends anything still left
+        s
+    });
+    let _ = watcher.join();
     failed += errors.len() as u32;
     let cancelled = cancel.is_cancelled();
     let error = if cancelled {
@@ -251,5 +282,49 @@ mod tests {
         assert_eq!((p.0.as_str(), p.1, p.2, p.3), ("My | Song", 3, 10, 50.0));
         let p = parse_progress("RRPROG|NA|NA|10|NA|40|x").unwrap();
         assert_eq!((p.1, p.2, p.3), (1, 1, 25.0));
+    }
+
+    /// A fake yt-dlp that leaves a helper running (like Deno) holding our
+    /// pipes. The download must still finish, and the helper must be gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_keeps_running_after_a_download() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rr-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("helper.pid");
+        let script = dir.join("fake-yt-dlp");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nsleep 60 &\necho $! > '{}'\necho 'RRDONE {{\"id\":\"a\",\"title\":\"A\",\"filepath\":\"/x/a.m4a\"}}'\nexit 0\n",
+                pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = Tools { ytdlp: script, deno: None };
+        let cancel = CancelHandle::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out_dir = dir.clone();
+        std::thread::spawn(move || {
+            let mut items = 0;
+            run(
+                Request { job: 1, url: "https://example.com", playlist: false, out_dir: &out_dir },
+                &tools,
+                &cancel,
+                &|_| {},
+                &mut |_| items += 1,
+            );
+            let _ = tx.send(items);
+        });
+        let items = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("download never finished");
+        assert_eq!(items, 1);
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let alive = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|st| !st.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
+            .unwrap_or(false);
+        assert!(!alive, "helper still running");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

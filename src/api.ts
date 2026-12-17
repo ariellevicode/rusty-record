@@ -60,6 +60,14 @@ export interface Info {
   version: string;
 }
 
+/** A download that was already running when this window opened. */
+export interface RunningDownload {
+  job: number;
+  url: string;
+  ok: number;
+  last: DlEvent | null;
+}
+
 export type DlEvent =
   | { kind: "status"; job: number; msg: string }
   | { kind: "progress"; job: number; title: string; index: number; count: number; percent: number }
@@ -98,6 +106,7 @@ export const api = {
 
   download: (url: string, playlist: boolean) => invoke<number>("start_download", { url, playlist }),
   cancelDownload: (job: number) => invoke("cancel_download", { job }),
+  runningDownloads: () => invoke<RunningDownload[]>("get_downloads"),
   updateDownloader: () => invoke<string>("update_downloader"),
   reinstallDownloader: () => invoke<string>("reinstall_downloader"),
   checkForUpdates: () => invoke<string>("check_for_updates"),
