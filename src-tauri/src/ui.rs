@@ -1,6 +1,7 @@
 //! Windows, tray icon and media keys.
 
 use crate::state::AppState;
+#[cfg(desktop)]
 use rr_core::player::Cmd;
 use rr_core::PlayerState;
 use serde::Serialize;

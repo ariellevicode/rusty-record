@@ -6,7 +6,9 @@ use crate::ui;
 use rr_core::downloader;
 use rr_core::downloader::{CancelHandle, DlEvent, Request};
 use rr_core::player::Cmd;
-use rr_core::tools::{AutoUpdate, Tools};
+#[cfg(not(target_os = "android"))]
+use rr_core::tools::AutoUpdate;
+use rr_core::tools::Tools;
 use rr_core::{Playlist, PlayerState, Repeat, Settings, Song};
 use serde::Serialize;
 use std::cell::RefCell;

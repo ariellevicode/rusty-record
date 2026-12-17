@@ -15,7 +15,8 @@ use rr_core::{Player, PlayerState};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
-use tauri::plugin::{Builder, PluginHandle, PluginInvokeError, TauriPlugin};
+use tauri::plugin::mobile::PluginInvokeError;
+use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{AppHandle, Manager, Wry};
 
 pub struct Mobile(PluginHandle<Wry>);
