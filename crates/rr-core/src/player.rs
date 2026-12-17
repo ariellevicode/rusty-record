@@ -11,14 +11,14 @@
 //!   while the current one fades out. Only one extra decoder is ever open, and
 //!   only near the end of a song, to keep memory low.
 
+use crate::decode::FileSource;
 use crate::models::Song;
 use crate::track::{Track, TrackCtl};
 use crate::util::Rng;
 use rodio::source::SamplesConverter;
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::BufReader;
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -119,17 +119,17 @@ impl Player {
                     let timeout = if eng.is_playing() { Duration::from_millis(250) } else { Duration::from_secs(5) };
                     let mut changed = match rx.recv_timeout(timeout) {
                         Ok(cmd) => {
-                            eng.handle(cmd);
+                            guarded(&mut eng, |e| e.handle(cmd));
                             // Drain anything else queued up so bursts (e.g. seek drags) are cheap.
                             while let Ok(cmd) = rx.try_recv() {
-                                eng.handle(cmd);
+                                guarded(&mut eng, |e| e.handle(cmd));
                             }
                             true
                         }
                         Err(RecvTimeoutError::Timeout) => false,
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
-                    changed |= eng.tick();
+                    changed |= guarded(&mut eng, |e| e.tick()).unwrap_or(true);
                     if changed || eng.is_playing() {
                         let snap = eng.snapshot();
                         if let Ok(mut s) = shared.lock() {
@@ -152,6 +152,22 @@ impl Player {
     }
 }
 
+/// Run engine code so that a bug (a panic) stops the current song with an
+/// error message instead of killing the audio thread or the whole app.
+fn guarded<T>(eng: &mut Engine, f: impl FnOnce(&mut Engine) -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut *eng))) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            eng.sink = None;
+            eng.ctl = None;
+            eng.clear_transition();
+            eng.playing = false;
+            eng.error = Some("Something went wrong playing this song.".into());
+            None
+        }
+    }
+}
+
 /// Release the audio device after this long without playback.
 const IDLE_RELEASE: Duration = Duration::from_secs(60);
 
@@ -162,7 +178,7 @@ const PRELOAD_LEAD: f64 = 8.0;
 /// Longest crossfade the engine accepts, in seconds.
 pub const MAX_CROSSFADE: f32 = 12.0;
 
-type Decoded = SamplesConverter<Decoder<BufReader<File>>, f32>;
+type Decoded = SamplesConverter<FileSource, f32>;
 
 /// What plays after the current song when it ends on its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,19 +220,6 @@ fn reshuffled(rng: &mut Rng, n: usize, avoid_first: Option<usize>) -> Vec<usize>
         order.swap(0, j);
     }
     order
-}
-
-/// Seconds from rodio 0.20's length estimate. It turns symphonia's fraction
-/// of a second into `1 / frac` nanoseconds, so only the whole seconds mean
-/// anything, and a length of exactly whole seconds (frac = 0) comes out
-/// u32::MAX ns ≈ 4.29 s too long. Undo that so crossfades start on time.
-fn decoder_length(d: Duration) -> f64 {
-    let secs = d.as_secs();
-    if d.subsec_nanos() == (u32::MAX % 1_000_000_000) && secs >= 4 {
-        (secs - 4) as f64
-    } else {
-        secs as f64
-    }
 }
 
 /// The next song, opened ahead of time.
@@ -346,13 +349,14 @@ impl Engine {
 
     /// Open a song's decoder. Returns the source and the best known length.
     fn open(song: &Song) -> Result<(Decoded, f64), String> {
-        let file = File::open(&song.path).map_err(|e| format!("Can't open \"{}\": {e}", song.title))?;
-        let source = Decoder::new(BufReader::new(file)).map_err(|e| format!("Can't play \"{}\": {e}", song.title))?;
+        std::fs::metadata(&song.path).map_err(|e| format!("Can't open \"{}\": {e}", song.title))?;
+        // Our own decoder: rodio's `Decoder::new` panics on every .m4a (see decode.rs).
+        let source = FileSource::open(Path::new(&song.path)).map_err(|e| format!("Can't play \"{}\": {e}", song.title))?;
         // Prefer the length yt-dlp reported (exact); fall back to the decoder's estimate.
         let duration = if song.duration > 0.0 {
             song.duration
         } else {
-            source.total_duration().map(decoder_length).unwrap_or(0.0)
+            source.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0)
         };
         Ok((source.convert_samples(), duration))
     }
@@ -858,13 +862,6 @@ mod tests {
         assert_eq!(auto_next(3, 2, Repeat::All, true), Some(Reshuffle));
         assert_eq!(auto_next(3, 1, Repeat::One, true), Some(Same));
         assert_eq!(auto_next(1, 0, Repeat::One, false), Some(Same));
-    }
-
-    #[test]
-    fn decoder_length_undoes_rodios_rounding_bug() {
-        assert_eq!(decoder_length(Duration::new(2, u32::MAX)), 2.0);
-        assert_eq!(decoder_length(Duration::new(183, 3)), 183.0);
-        assert_eq!(decoder_length(Duration::ZERO), 0.0);
     }
 
     #[test]

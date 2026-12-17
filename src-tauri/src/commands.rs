@@ -277,13 +277,8 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
                     let ids = added.borrow();
                     if make_playlist && !ids.is_empty() {
                         let name = playlist_title.clone().unwrap_or_else(|| "Downloaded playlist".into());
-                        let db = st.db.lock().unwrap();
-                        let pid = match db.find_playlist(&name) {
-                            Ok(Some(id)) => Some(id),
-                            _ => db.create_playlist(&name).ok(),
-                        };
-                        if let Some(pid) = pid {
-                            let _ = db.add_to_playlist(pid, &ids);
+                        if let Err(err) = st.db.lock().unwrap().add_downloaded_playlist(&name, &ids) {
+                            eprintln!("saving downloaded playlist failed: {err:#}");
                         }
                     }
                     ui::emit_ui(&app, "library-changed", ());

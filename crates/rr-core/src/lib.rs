@@ -4,6 +4,7 @@
 //! app today and a mobile (Tauri Android/iOS) build later.
 
 pub mod db;
+pub mod decode;
 pub mod downloader;
 pub mod models;
 pub mod player;

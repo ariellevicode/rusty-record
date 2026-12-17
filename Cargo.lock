@@ -3387,6 +3387,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "symphonia",
  "ureq",
  "zip 2.6.1",
 ]
