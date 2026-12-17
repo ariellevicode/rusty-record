@@ -33,7 +33,7 @@ To check it yourself, open Task Manager, play a song, minimize Rusty Record, and
 
 Download `Rusty Record_x.y.z_x64-setup.exe` from the **Releases** page (or from the **Actions** tab → latest run → *Artifacts*) and run it. It installs for your user only, so no admin rights are needed.
 
-The first time you download something, the app fetches **yt-dlp** (the downloader) and **Deno** (a JavaScript runtime that yt-dlp needs for YouTube). That's about 50 MB, one time, saved into the app's data folder. If downloads ever start failing, go to **Settings → Downloader → Update**. YouTube changes things often, and yt-dlp releases fixes quickly.
+The first time you download something, the app fetches **yt-dlp** (the downloader) and **Deno** (a JavaScript runtime that yt-dlp needs for YouTube). That's about 50 MB, one time, saved into the app's data folder. YouTube changes things often and yt-dlp releases fixes quickly, so before a download the app checks at most once a day for a newer yt-dlp and updates it (one small request to GitHub; nothing runs in the background). You can turn this off in **Settings → Downloads**, and **Settings → Downloader → Update** still updates by hand.
 
 > ⚠️ Downloading from YouTube is against YouTube's Terms of Service. Only download things for your own personal listening, and respect the artists. YouTube Music Premium is the official way to listen offline.
 
@@ -55,7 +55,7 @@ crates/rr-core/      platform-independent core (reusable for a future mobile app
   db.rs              SQLite library: songs, playlists
   player.rs          audio engine thread: queue, shuffle, repeat, seek
   downloader.rs      yt-dlp wrapper: progress parsing, playlist downloads
-  tools.rs           first-run download of yt-dlp + Deno
+  tools.rs           first-run download of yt-dlp + Deno, daily yt-dlp update check
   settings.rs        settings.json
 src-tauri/           desktop shell: commands, tray, windows, media keys
 src/                 UI (vanilla TypeScript): main window + mini player

@@ -2,7 +2,7 @@ use rr_core::downloader::CancelHandle;
 use rr_core::{Db, Player, Settings};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
@@ -51,8 +51,11 @@ pub struct AppState {
     pub paths: Paths,
     pub jobs: Mutex<HashMap<u64, CancelHandle>>,
     pub next_job: AtomicU64,
-    /// Serializes first-run tool downloads.
+    /// Serializes first-run tool downloads and yt-dlp updates.
     pub tools_lock: Mutex<()>,
+    /// How many downloads are running yt-dlp right now. Changed only while
+    /// holding `tools_lock`, so an update never replaces a running yt-dlp.
+    pub ytdlp_running: AtomicUsize,
     /// Set right before we destroy the main window on minimize, so the
     /// resulting "last window closed" doesn't quit the app.
     pub hiding_to_tray: AtomicBool,
@@ -68,6 +71,7 @@ impl AppState {
             jobs: Mutex::new(HashMap::new()),
             next_job: AtomicU64::new(1),
             tools_lock: Mutex::new(()),
+            ytdlp_running: AtomicUsize::new(0),
             hiding_to_tray: AtomicBool::new(false),
         }
     }

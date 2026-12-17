@@ -27,6 +27,8 @@ pub struct Settings {
     pub repeat: String,
     /// Automatically make a playlist when downloading a YouTube playlist.
     pub playlist_from_download: bool,
+    /// Before a download, check (at most once a day) for a newer yt-dlp and update it.
+    pub auto_update_downloader: bool,
 }
 
 impl Default for Settings {
@@ -43,6 +45,7 @@ impl Default for Settings {
             shuffle: false,
             repeat: "off".into(),
             playlist_from_download: true,
+            auto_update_downloader: true,
         }
     }
 }
