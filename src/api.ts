@@ -50,6 +50,7 @@ export interface Settings {
   autoUpdateDownloader: boolean;
   /** Seconds songs fade into each other; 0 = off (gapless). */
   crossfadeSecs: number;
+  autoUpdate: boolean;
 }
 
 export interface Info {
@@ -57,6 +58,14 @@ export interface Info {
   dataDir: string;
   downloaderInstalled: boolean;
   version: string;
+}
+
+/** A download that was already running when this window opened. */
+export interface RunningDownload {
+  job: number;
+  url: string;
+  ok: number;
+  last: DlEvent | null;
 }
 
 export type DlEvent =
@@ -97,8 +106,10 @@ export const api = {
 
   download: (url: string, playlist: boolean) => invoke<number>("start_download", { url, playlist }),
   cancelDownload: (job: number) => invoke("cancel_download", { job }),
+  runningDownloads: () => invoke<RunningDownload[]>("get_downloads"),
   updateDownloader: () => invoke<string>("update_downloader"),
   reinstallDownloader: () => invoke<string>("reinstall_downloader"),
+  checkForUpdates: () => invoke<string>("check_for_updates"),
 
   settings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke("save_settings", { settings }),

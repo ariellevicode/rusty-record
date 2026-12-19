@@ -187,6 +187,17 @@ async function main() {
     reloadTimer = window.setTimeout(reloadLibrary, 300);
   });
   await listen<DlEvent>("download-event", (ev) => onDownloadEvent(ev.payload));
+  // Minimizing closes this window, so downloads started before it opened
+  // only exist in the app; show them again so they can be followed or cancelled.
+  for (const d of (await safe(api.runningDownloads())) ?? []) {
+    if (S.jobs.has(d.job)) continue;
+    S.jobs.set(d.job, { id: d.job, url: d.url, msg: "Downloading…", percent: 0, status: "running", ok: d.ok });
+    if (d.last) onDownloadEvent(d.last);
+  }
+  if (S.jobs.size) {
+    renderSide();
+    if (S.view.kind === "downloads") renderMain();
+  }
   await listen<Settings>("settings-changed", (ev) => {
     S.settings = ev.payload;
     applyTheme(S.settings);
@@ -529,6 +540,12 @@ function settingsView(): string {
           <div class="val"><button data-act="import">Import folder…</button></div></div>
       </div>
 
+      <div class="card desk"><h3>Updates</h3>
+        ${chk("autoUpdate", "Check for updates automatically", "Looks for a new version shortly after the app starts and once a day, and asks before installing anything.")}
+        <div class="field"><div class="lbl">Check now<span class="hint">You're on version ${esc(S.info.version)}.</span></div>
+          <div class="val"><button data-act="check-update">Check now</button></div></div>
+      </div>
+
       <div class="card"><h3>About</h3>
         <div class="field"><div class="lbl">Rusty Record ${esc(S.info.version)}<span class="hint">Downloading from YouTube is against YouTube's Terms of Service. Only download things for your own personal listening.</span></div>
           <div class="val desk"><button data-act="open-data">Data folder</button></div></div>
@@ -859,6 +876,14 @@ function wireEvents() {
         b.disabled = true;
         b.textContent = act === "update-dl" ? "Updating…" : "Reinstalling…";
         const msg = await safe(act === "update-dl" ? api.updateDownloader() : api.reinstallDownloader());
+        if (msg) toast(msg, 4000);
+        return renderMain(true);
+      }
+      case "check-update": {
+        const b = t.closest("button")!;
+        b.disabled = true;
+        b.textContent = "Checking…";
+        const msg = await safe(api.checkForUpdates());
         if (msg) toast(msg, 4000);
         return renderMain(true);
       }

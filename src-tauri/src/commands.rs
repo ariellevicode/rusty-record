@@ -1,6 +1,6 @@
 //! Commands callable from the UI (`invoke("name", {...})`).
 
-use crate::state::AppState;
+use crate::state::{AppState, Job};
 use crate::ui;
 #[cfg(not(target_os = "android"))]
 use rr_core::downloader;
@@ -222,13 +222,16 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
     }
     let job = st.next_job.fetch_add(1, Ordering::SeqCst);
     let cancel = CancelHandle::default();
-    st.jobs.lock().unwrap().insert(job, cancel.clone());
+    st.jobs.lock().unwrap().insert(job, Job { job, url: url.clone(), ok: 0, last: None, cancel: cancel.clone() });
 
     std::thread::Builder::new()
         .name(format!("rr-dl-{job}"))
         .spawn(move || {
             let st = app.state::<AppState>();
-            let emit = |ev: DlEvent| ui::emit_ui(&app, "download-event", ev);
+            let emit = |ev: DlEvent| {
+                st.note_download(job, &ev);
+                ui::emit_ui(&app, "download-event", ev);
+            };
 
             // 1. Make sure yt-dlp (+ Deno) are installed, and (at most once a
             //    day, only if no other download is using it) up to date.
@@ -284,13 +287,8 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
                     let ids = added.borrow();
                     if make_playlist && !ids.is_empty() {
                         let name = playlist_title.clone().unwrap_or_else(|| "Downloaded playlist".into());
-                        let db = st.db.lock().unwrap();
-                        let pid = match db.find_playlist(&name) {
-                            Ok(Some(id)) => Some(id),
-                            _ => db.create_playlist(&name).ok(),
-                        };
-                        if let Some(pid) = pid {
-                            let _ = db.add_to_playlist(pid, &ids);
+                        if let Err(err) = st.db.lock().unwrap().add_downloaded_playlist(&name, &ids) {
+                            eprintln!("saving downloaded playlist failed: {err:#}");
                         }
                     }
                     ui::emit_ui(&app, "library-changed", ());
@@ -320,9 +318,17 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
 
 #[tauri::command]
 pub fn cancel_download(st: State<AppState>, job: u64) {
-    if let Some(c) = st.jobs.lock().unwrap().get(&job) {
-        c.cancel();
+    if let Some(j) = st.jobs.lock().unwrap().get(&job) {
+        j.cancel.cancel();
     }
+}
+
+/// Downloads still running, so a newly opened window can show them.
+#[tauri::command]
+pub fn get_downloads(st: State<AppState>) -> Vec<Job> {
+    let mut jobs: Vec<Job> = st.jobs.lock().unwrap().values().cloned().collect();
+    jobs.sort_by_key(|j| j.job);
+    jobs
 }
 
 #[tauri::command]
@@ -352,6 +358,20 @@ pub async fn reinstall_downloader(st: State<'_, AppState>) -> R<String> {
     })
     .await
     .map_err(e)?
+}
+
+/// "Check now" in Settings. Asks before installing anything.
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> R<String> {
+    #[cfg(desktop)]
+    {
+        crate::updater::check_and_prompt(&app, true).await
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = app;
+        Err("Updates come through the app store on this device.".into())
+    }
 }
 
 // ---------------- settings & misc ----------------
