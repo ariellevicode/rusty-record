@@ -25,6 +25,7 @@ A tiny, offline-first music player for Windows. Paste a YouTube link (a song or 
 | Minimize / close | The window, including its webview, is **destroyed**, not hidden. Only the Rust process and the tray icon remain. Opening the app again rebuilds the window in about a second. |
 | Idle | The audio thread sleeps between events, and the audio device is released after 60 s of not playing. |
 | Downloads | yt-dlp runs only while a download is in progress. |
+| Updates | One sleeping thread checks GitHub 90 s after start and then once a day (a few KB, no window needed). Turn it off in *Settings → Updates*. |
 | UI | Plain TypeScript with no framework, about 12 KB gzipped. |
 | Installer | Tauri (uses the WebView2 built into Windows), a few MB. |
 
@@ -72,10 +73,26 @@ All the logic lives in `rr-core`, which has no Tauri or desktop dependencies. Ta
 Bump the version in `package.json`, `src-tauri/tauri.conf.json` and `Cargo.toml`, then:
 
 ```bash
-git tag v0.1.0 && git push --tags
+git tag v0.2.0 && git push --tags
 ```
 
-CI builds the installer and attaches it to a GitHub Release.
+CI builds the installer, signs it for the auto-updater, and attaches it to a GitHub Release together with `latest.json`. Installed copies of the app read that file from the newest release and offer the update. The tag has to match the version in `src-tauri/tauri.conf.json`.
+
+### Auto-update signing key (one time)
+
+The updater only installs files signed with your key, so nobody else can push an update to your users.
+
+1. On your own computer, in the project folder, run:
+   ```bash
+   npx tauri signer generate -w ~/.tauri/rusty-record.key
+   ```
+   Pick a password when it asks. This writes the private key (`rusty-record.key`) and the public key (`rusty-record.key.pub`). Back up the private key and its password somewhere safe: if you lose them, installed copies can't update any more. Never commit the private key.
+2. In GitHub, open the repo's **Settings → Secrets and variables → Actions → New repository secret** and add:
+   - `TAURI_SIGNING_PRIVATE_KEY`: the whole contents of `rusty-record.key`
+   - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`: the password you picked
+3. Put the contents of `rusty-record.key.pub` in `src-tauri/tauri.conf.json` as `plugins.updater.pubkey`. The public key is safe to commit.
+
+Until the secret is there, builds and releases still work, but they are unsigned and come without `latest.json`, so the app won't see them as updates. Once the secret is added, a release also needs the real public key in `tauri.conf.json`, or CI stops with a message saying so.
 
 ## License
 

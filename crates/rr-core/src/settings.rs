@@ -31,6 +31,8 @@ pub struct Settings {
     pub auto_update_downloader: bool,
     /// Seconds songs fade into each other. 0 = off (songs play back to back, no gap).
     pub crossfade_secs: u32,
+    /// Look for a new Rusty Record version at startup and once a day.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +51,7 @@ impl Default for Settings {
             playlist_from_download: true,
             auto_update_downloader: true,
             crossfade_secs: 0,
+            auto_update: true,
         }
     }
 }

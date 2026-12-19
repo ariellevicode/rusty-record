@@ -35,5 +35,12 @@
       "webviewInstallMode": { "type": "downloadBootstrapper" },
       "nsis": { "installMode": "currentUser" }
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "REPLACE_WITH_RUSTY_RECORD_UPDATER_PUBLIC_KEY",
+      "endpoints": ["https://github.com/ariellevicode/rusty-record/releases/latest/download/latest.json"],
+      "windows": { "installMode": "passive" }
+    }
   }
 }
