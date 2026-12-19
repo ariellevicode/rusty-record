@@ -120,7 +120,8 @@ val copyCxxShared by tasks.registering {
         }
     }
 }
-android.sourceSets.getByName("main").jniLibs.srcDir(cxxSharedDir)
+// A plain folder: AGP 9 refuses a Provider here.
+android.sourceSets.getByName("main").jniLibs.srcDir(cxxSharedDir.get().asFile)
 tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
     dependsOn(copyCxxShared)
 }
