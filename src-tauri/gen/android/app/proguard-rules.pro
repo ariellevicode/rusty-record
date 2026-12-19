@@ -32,3 +32,4 @@
 -dontwarn javax.script.**
 -dontwarn com.google.re2j.**
 -dontwarn org.jsoup.**
+-dontwarn jdk.dynalink.**
