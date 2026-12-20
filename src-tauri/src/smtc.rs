@@ -286,3 +286,87 @@ fn cover(path: &str) -> windows::core::Result<RandomAccessStreamReference> {
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.join()?;
     RandomAccessStreamReference::CreateFromFile(&file)
 }
+
+#[cfg(test)]
+mod tests {
+    //! Run on the Windows CI machine (`cargo test -p rusty-record --lib smtc`):
+    //! these talk to the real Windows media controls, not a mock.
+    use super::*;
+    use rr_core::{Repeat, Song};
+
+    fn player() -> Player {
+        Player::spawn(0.5, false, Repeat::Off, |_| {})
+    }
+
+    fn song(title: &str, artist: &str, thumb: Option<String>) -> Song {
+        Song {
+            id: 1,
+            yt_id: None,
+            title: title.into(),
+            artist: artist.into(),
+            duration: 0.0,
+            path: String::new(),
+            thumb,
+            added_at: 0,
+        }
+    }
+
+    #[test]
+    fn overlay_shows_song_status_and_cover() -> windows::core::Result<()> {
+        let (_hwnd, smtc) = init(&player(), true)?;
+        assert!(smtc.IsEnabled()?);
+        assert!(smtc.IsPlayEnabled()? && smtc.IsPauseEnabled()?);
+        assert!(smtc.IsNextEnabled()? && smtc.IsPreviousEnabled()?);
+        assert_eq!(smtc.PlaybackStatus()?, MediaPlaybackStatus::Closed);
+
+        let cover = concat!(env!("CARGO_MANIFEST_DIR"), "/icons/128x128.png").to_string();
+        let s = song("Test Song ✓", "Test Artist", Some(cover));
+        apply(&smtc, Msg::Track(Some(Track { title: s.title.clone(), artist: s.artist.clone(), thumb: s.thumb.clone() })))?;
+        apply(&smtc, Msg::Playing(true))?;
+
+        let du = smtc.DisplayUpdater()?;
+        assert_eq!(du.Type()?, MediaPlaybackType::Music);
+        assert_eq!(du.MusicProperties()?.Title()?.to_string(), "Test Song ✓");
+        assert_eq!(du.MusicProperties()?.Artist()?.to_string(), "Test Artist");
+        assert!(du.Thumbnail().is_ok(), "cover should be set");
+        assert_eq!(smtc.PlaybackStatus()?, MediaPlaybackStatus::Playing);
+
+        apply(&smtc, Msg::Playing(false))?;
+        assert_eq!(smtc.PlaybackStatus()?, MediaPlaybackStatus::Paused);
+
+        // A song without a cover (or with a missing file) still shows its title.
+        apply(&smtc, Msg::Track(Some(Track { title: "No Cover".into(), artist: String::new(), thumb: Some("C:\\nope.webp".into()) })))?;
+        assert_eq!(du.MusicProperties()?.Title()?.to_string(), "No Cover");
+        assert!(du.Thumbnail().is_err(), "no cover after a song without one");
+
+        // Queue emptied: overlay closes.
+        apply(&smtc, Msg::Track(None))?;
+        assert_eq!(smtc.PlaybackStatus()?, MediaPlaybackStatus::Closed);
+
+        // The "Media keys" setting turns the overlay off and on.
+        apply(&smtc, Msg::Enabled(false))?;
+        assert!(!smtc.IsEnabled()?);
+        apply(&smtc, Msg::Enabled(true))?;
+        assert!(smtc.IsEnabled()?);
+        Ok(())
+    }
+
+    #[test]
+    fn starts_in_background_and_accepts_updates() {
+        assert!(start(player(), true), "media controls thread should start");
+        assert!(is_running());
+        let mut st = PlayerState::default();
+        st.current = Some(song("Background", "Artist", None));
+        st.playing = true;
+        // Same snapshot twice: second one is deduplicated, neither may panic.
+        on_player_change(&st);
+        on_player_change(&st);
+        st.playing = false;
+        on_player_change(&st);
+        st.current = None;
+        on_player_change(&st);
+        set_enabled(false);
+        set_enabled(true);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+}
