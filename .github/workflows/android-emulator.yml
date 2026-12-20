@@ -68,6 +68,16 @@ jobs:
           "$tools/apksigner" sign --ks "$RUNNER_TEMP/test.jks" --ks-key-alias test \
             --ks-pass "pass:$pass" --key-pass "pass:$pass" --out "$RUNNER_TEMP/test.apk" "$RUNNER_TEMP/aligned.apk"
 
+      # The emulator needs about 7.5 GB for its data partition, and the build
+      # leaves the runner short of that. None of these are needed any more.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/lib/node_modules /usr/share/swift
+          rm -rf src-tauri/target src-tauri/gen/android/app/build "$ANDROID_HOME"/ndk
+          df -h /
+
       - name: Make a test song
         run: |
           python3 - <<'PY'
@@ -92,6 +102,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
+          cores: 4
           arch: x86_64
           target: google_apis
           disable-animations: true
