@@ -114,12 +114,14 @@ if adb push "$TONE" "$music/test/Test Tone - Sine 440.wav" >/dev/null; then
   else
     fail "keeps playing after leaving the app: $(echo "$st" | jq -c '{playing, position}')"
   fi
-  # What Android's media system shows for the app's session (3 = playing, 2 = paused).
-  session_state() { adb shell dumpsys media_session | tr -d '\r' | awk '/com.rustyrecord.app/{f=1} f && /state=PlaybackState/{match($0, /state=[0-9]+/); print substr($0, RSTART+6, RLENGTH-6); exit}'; }
+  # The key goes through Android's media session to the app's service and on
+  # to the player, so check the player itself.
+  playing() { cdp invoke get_player_state | jq .playing; }
   adb shell input keyevent KEYCODE_MEDIA_PAUSE; sleep 2
-  [ "$(session_state)" = "2" ] && pass "headset pause button" || fail "headset pause button (session state $(session_state))"
+  [ "$(playing)" = "false" ] && pass "headset pause button" || fail "headset pause button"
+  adb shell dumpsys media_session | tr -d '\r' | grep -A12 "com.rustyrecord.app" | grep -iE "state=|active=" | head -4 || true
   adb shell input keyevent KEYCODE_MEDIA_PLAY; sleep 2
-  [ "$(session_state)" = "3" ] && pass "headset play button" || fail "headset play button (session state $(session_state))"
+  [ "$(playing)" = "true" ] && pass "headset play button" || fail "headset play button"
   p2=$(adb shell pidof "$PKG" | tr -d '\r')
   [ "$p2" = "$pid" ] && pass "app process survives pause/play in the background" || fail "app process survives pause/play in the background (pid $pid, now '$p2')"
   adb shell input keyevent KEYCODE_MEDIA_PAUSE; sleep 1
