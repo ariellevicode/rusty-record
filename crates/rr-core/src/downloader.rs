@@ -52,9 +52,9 @@ pub struct Request<'a> {
     pub out_dir: &'a Path,
 }
 
-/// Is this link a playlist (or a video inside a playlist)?
+/// Is this link a playlist or Mix (or a video inside one)?
 pub fn looks_like_playlist(url: &str) -> bool {
-    url.contains("list=") && !url.contains("list=RD") // RD… = endless auto-mixes
+    crate::links::parse(url).is_some_and(|l| l.list.is_some())
 }
 
 /// Run a download to completion. `on_item` is called for each finished song
@@ -86,7 +86,10 @@ pub fn run(
     if let Some(deno) = &tools.deno {
         cmd.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
     }
-    cmd.arg(if req.playlist { "--yes-playlist" } else { "--no-playlist" });
+    // Clean link (no si=/pp=… junk); Mixes get a batch limit (see links.rs).
+    let link = crate::links::prepare(req.url, req.playlist);
+    cmd.arg(if link.playlist { "--yes-playlist" } else { "--no-playlist" });
+    cmd.args(&link.args);
     // Native AAC audio (format 140 on YouTube); fall back to any m4a/mp4 audio.
     cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/140"]);
     cmd.args(["--write-thumbnail", "-o", "%(id)s.%(ext)s", "-o", "thumbnail:%(id)s.%(ext)s"]);
@@ -98,7 +101,7 @@ pub fn run(
         "--print",
         "after_move:RRDONE %(.{id,title,uploader,artist,creator,duration,filepath,playlist_title})j",
     ]);
-    cmd.arg("--").arg(req.url);
+    cmd.arg("--").arg(&link.url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
 
     on_event(DlEvent::Status { job, msg: "Looking up the link…".into() });
@@ -223,7 +226,9 @@ fn parse_progress(line: &str) -> Option<(String, u32, u32, f32)> {
 
 fn friendly_error(e: &str) -> String {
     let lower = e.to_lowercase();
-    if lower.contains("private video") || lower.contains("sign in") {
+    if lower.contains(" rdmm") {
+        "This Mix couldn't be opened. Personal mixes (\"My Mix\") need a sign-in; try the Mix link from a song instead.".into()
+    } else if lower.contains("private video") || lower.contains("sign in") {
         format!("This video/playlist needs a sign-in or is private. ({e})")
     } else if lower.contains("unsupported url") || lower.contains("is not a valid url") {
         "That doesn't look like a YouTube link.".into()
@@ -276,12 +281,62 @@ mod tests {
         assert_eq!(m.artist, "Band");
         assert_eq!(m.duration, 61.5);
         assert_eq!(m.playlist_title, None);
-        assert!(looks_like_playlist("https://www.youtube.com/watch?v=x&list=PLabc"));
-        assert!(!looks_like_playlist("https://youtu.be/x"));
+        assert!(looks_like_playlist("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLabc"));
+        assert!(!looks_like_playlist("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(looks_like_playlist("https://youtube.com/playlist?list=RD_e2zsZGYQ_g&playnext=1&si=x"));
         let p = parse_progress("RRPROG|3|10|500|1000|NA|My | Song").unwrap();
         assert_eq!((p.0.as_str(), p.1, p.2, p.3), ("My | Song", 3, 10, 50.0));
         let p = parse_progress("RRPROG|NA|NA|10|NA|40|x").unwrap();
         assert_eq!((p.1, p.2, p.3), (1, 1, 25.0));
+    }
+
+    /// A Mix link from the share button reaches yt-dlp as a clean watch link
+    /// with a batch limit, and still keeps already-downloaded songs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mix_link_is_cleaned_and_bounded() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rr-mix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let args_file = dir.join("args.txt");
+        let script = dir.join("fake-yt-dlp");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '{}'\necho 'RRDONE {{\"id\":\"a\",\"title\":\"A\",\"filepath\":\"/x/a.m4a\",\"playlist_title\":\"Mix - A\"}}'\n",
+                args_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tools = Tools { ytdlp: script, deno: None };
+        let titles = std::cell::RefCell::new(Vec::new());
+        let mut items = 0;
+        run(
+            Request {
+                job: 1,
+                url: "https://youtube.com/playlist?list=RD_e2zsZGYQ_g&playnext=1&si=bei-VhAwlzO-i2pv",
+                playlist: true,
+                out_dir: &dir,
+            },
+            &tools,
+            &CancelHandle::default(),
+            &|ev| {
+                if let DlEvent::Done { playlist_title, .. } = ev {
+                    titles.borrow_mut().push(playlist_title);
+                }
+            },
+            &mut |_| items += 1,
+        );
+        let args: Vec<String> = std::fs::read_to_string(&args_file).unwrap().lines().map(str::to_string).collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(items, 1);
+        assert_eq!(titles.into_inner(), vec![Some("Mix - A".to_string())]);
+        assert!(args.contains(&"--yes-playlist".to_string()));
+        let i = args.iter().position(|a| a == "--playlist-items").expect("batch limit");
+        assert_eq!(args[i + 1], "1:50");
+        assert_eq!(args.last().unwrap(), "https://www.youtube.com/watch?v=_e2zsZGYQ_g&list=RD_e2zsZGYQ_g");
+        assert!(!args.iter().any(|a| a == "--no-part"), "already-downloaded songs must stay skipped");
     }
 
     /// A fake yt-dlp that leaves a helper running (like Deno) holding our

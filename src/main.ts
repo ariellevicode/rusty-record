@@ -376,14 +376,22 @@ function playFromList(i: number) {
 
 // ---------------- downloads view ----------------
 
-const isPlaylistLink = (u: string) => /[?&]list=/.test(u) && !/[?&]list=RD/.test(u);
-const isPurePlaylist = (u: string) => /\/playlist\?/.test(u) || (isPlaylistLink(u) && !/[?&]v=|youtu\.be\//.test(u));
+/** Songs taken from a YouTube Mix (same as MIX_BATCH in rr-core links.rs). */
+const MIX_BATCH = 50;
+
+const isPlaylistLink = (u: string) => /[?&]list=[\w-]/.test(u);
+/** YouTube Mix (auto-generated, list id RD…). RDCLAK… are real YouTube Music playlists. */
+const isMixLink = (u: string) => /[?&]list=RD/.test(u) && !/[?&]list=RDCLAK/.test(u);
+/** Mix ids like RD<id>, RDAMVM<id> and RDMM<id> carry their starting song. */
+const mixHasSong = (u: string) => /[?&]list=RD(?:AMVM|MM)?[\w-]{11}(?:[&#]|$)/.test(u);
+const isPurePlaylist = (u: string) =>
+  (/\/playlist\?/.test(u) || (isPlaylistLink(u) && !/[?&]v=|youtu\.be\//.test(u))) && !(isMixLink(u) && mixHasSong(u));
 
 function downloadsView(): string {
   const jobs = [...S.jobs.values()].reverse();
   return `
     <div class="head"><div><h1>Download</h1>
-      <div class="sub">Paste a YouTube (or YouTube Music) link to a song or a playlist. Songs are saved as audio files and play offline.</div></div></div>
+      <div class="sub">Paste a YouTube (or YouTube Music) link to a song, a playlist or a Mix. Songs are saved as audio files and play offline.</div></div></div>
     <div class="scroll">
       <div class="card">
         <div class="dl-input">
@@ -400,6 +408,12 @@ function downloadsView(): string {
 }
 
 function dlButtons(url: string): string {
+  if (isMixLink(url)) {
+    return (
+      `<button class="primary" data-dl="playlist" title="A Mix has no end, so this takes the first ${MIX_BATCH} songs. Songs you already have are skipped.">Download Mix (${MIX_BATCH} songs)</button>` +
+      (isPurePlaylist(url) ? "" : `<button data-dl="single">Just this song</button>`)
+    );
+  }
   if (isPlaylistLink(url)) {
     return (
       `<button class="primary" data-dl="playlist">Download whole playlist</button>` +

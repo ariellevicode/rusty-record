@@ -5,7 +5,7 @@ A tiny, offline-first music player for Windows. Paste a YouTube link (a song or 
 ## Features
 
 - **Offline playback** of everything you've downloaded or imported (m4a, mp3, flac, wav, ogg).
-- **Download from YouTube**: one song, or a whole playlist (unlisted playlists work too). Downloading a YouTube playlist automatically creates a matching playlist here. Downloading the same playlist again later adds only the new songs.
+- **Download from YouTube**: one song, or a whole playlist (unlisted playlists work too). Downloading a YouTube playlist automatically creates a matching playlist here. Downloading the same playlist again later adds only the new songs. YouTube Mix links (`list=RD…`) work too: a Mix has no end, so the first 50 songs are downloaded into a "Mix - <song>" playlist.
 - **Playlists**: create, rename, delete, drag to reorder, and drag songs onto a playlist in the sidebar.
 - **Playback**: shuffle, repeat (all/one), a play queue with "play next" and "add to queue", seek, volume and mute.
 - **Mini player** you can turn on and off that stays on top of other windows (button in the bottom right, or from the tray).
@@ -57,6 +57,7 @@ crates/rr-core/      platform-independent core (reusable for a future mobile app
   db.rs              SQLite library: songs, playlists
   player.rs          audio engine thread: queue, shuffle, repeat, seek
   downloader.rs      yt-dlp wrapper: progress parsing, playlist downloads
+  links.rs           cleans pasted YouTube links, spots Mixes
   tools.rs           first-run download of yt-dlp + Deno, daily yt-dlp update check
   settings.rs        settings.json
 src-tauri/           desktop shell: commands, tray, windows, media keys
