@@ -278,12 +278,19 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
             let out_dir = st.music_dir();
             ui::allow_dir(&app, &out_dir);
             let make_playlist = playlist && st.settings.lock().unwrap().playlist_from_download;
+            let kind = rr_core::links::prepare(&url, playlist).kind;
             let added: RefCell<Vec<i64>> = RefCell::new(Vec::new());
+            let first_song: RefCell<Option<String>> = RefCell::new(None);
 
-            let on_event = |ev: DlEvent| {
-                if let DlEvent::Done { playlist_title, .. } = &ev {
-                    // Turn a downloaded YouTube playlist into a local one (or
-                    // add new songs to it if it already exists — handy for syncing).
+            let on_event = |mut ev: DlEvent| {
+                if let DlEvent::Done { playlist_title, .. } = &mut ev {
+                    if playlist {
+                        // "Mix - Song" for Mixes, YouTube's title otherwise.
+                        let name = rr_core::links::playlist_name(&kind, playlist_title.as_deref(), first_song.borrow().as_deref());
+                        *playlist_title = Some(name);
+                    }
+                    // Turn a downloaded YouTube playlist or Mix into a local one
+                    // (or add new songs to it if it already exists — handy for syncing).
                     let ids = added.borrow();
                     if make_playlist && !ids.is_empty() {
                         let name = playlist_title.clone().unwrap_or_else(|| "Downloaded playlist".into());
@@ -296,6 +303,7 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
                 emit(ev);
             };
             let mut on_item = |meta: rr_core::DownloadedMeta| {
+                first_song.borrow_mut().get_or_insert_with(|| meta.title.clone());
                 let res = st.db.lock().unwrap().upsert_downloaded(&meta);
                 if let Ok(id) = res {
                     added.borrow_mut().push(id);

@@ -7,6 +7,7 @@ pub mod db;
 pub mod decode;
 pub mod direct;
 pub mod downloader;
+pub mod links;
 pub mod models;
 pub mod player;
 pub mod proc;
