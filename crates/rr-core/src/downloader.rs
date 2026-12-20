@@ -164,6 +164,7 @@ pub fn run_with(
     let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
     let mut last_index = 0u32;
     let mut stalled = false;
+    let mut last_line = String::new();
     loop {
         let line = match lines.rx.recv_timeout(limits.stall) {
             Ok(l) => l,
@@ -175,6 +176,9 @@ pub fn run_with(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        if !line.trim().is_empty() {
+            last_line = line.clone();
+        }
         if let Some(mut p) = parse_progress(&line) {
             if let Some(t) = total {
                 // Songs are passed one by one, so yt-dlp doesn't number them.
@@ -220,8 +224,9 @@ pub fn run_with(
         None
     } else if stalled && ok == 0 {
         Some(format!(
-            "YouTube stopped answering for {} minutes, so the download was stopped. Try again in a bit.",
-            limits.stall.as_secs() / 60
+            "YouTube stopped answering for {} minutes, so the download was stopped. Try again in a bit.{}",
+            limits.stall.as_secs() / 60,
+            last_said(&last_line)
         ))
     } else if ok == 0 {
         Some(match errors.last() {
@@ -288,6 +293,7 @@ fn list_mix(url: &str, tools: &Tools, cancel: &CancelHandle, job: u64, on_event:
     let mut title: Option<String> = None;
     let mut errors: Vec<String> = Vec::new();
     let mut timed_out = false;
+    let mut last_line = String::new();
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let line = match lines.rx.recv_timeout(left.min(limits.stall)) {
@@ -298,6 +304,9 @@ fn list_mix(url: &str, tools: &Tools, cancel: &CancelHandle, job: u64, on_event:
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        if !line.trim().is_empty() {
+            last_line = line.clone();
+        }
         if let Some(rest) = line.strip_prefix("RRID ") {
             let (id, t) = rest.split_once('|').unwrap_or((rest, ""));
             let id = id.trim();
@@ -328,11 +337,22 @@ fn list_mix(url: &str, tools: &Tools, cancel: &CancelHandle, job: u64, on_event:
     MixList::Failed(match errors.last() {
         Some(e) => friendly_error(e),
         None if timed_out => format!(
-            "YouTube didn't list this Mix's songs within {} seconds. Try again, or use \"Just this song\".",
-            limits.mix_lookup.as_secs()
+            "YouTube didn't list this Mix's songs within {} seconds. Try again, or use \"Just this song\".{}",
+            limits.mix_lookup.as_secs(),
+            last_said(&last_line)
         ),
         None => "This Mix came back empty. Try again, or use \"Just this song\".".into(),
     })
+}
+
+/// " (Last thing yt-dlp said: …)", so a stuck download says where it stuck.
+fn last_said(line: &str) -> String {
+    let line = line.trim();
+    if line.is_empty() {
+        return String::new();
+    }
+    let short: String = line.chars().take(160).collect();
+    format!(" (Last thing yt-dlp said: {short})")
 }
 
 /// End the running yt-dlp (and whatever it started) without marking the
@@ -661,7 +681,9 @@ esac
         assert!(secs < 10.0, "took {secs}s");
         assert_eq!(items, 0);
         let DlEvent::Done { error, .. } = done else { unreachable!() };
-        assert!(error.unwrap().contains("stopped answering"));
+        let error = error.unwrap();
+        assert!(error.contains("stopped answering"), "{error}");
+        assert!(error.contains("Last thing yt-dlp said: [youtube] Extracting URL"), "{error}");
     }
 
     /// A fake yt-dlp that leaves a helper running (like Deno) holding our
