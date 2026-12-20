@@ -12,7 +12,8 @@
 //! makes it up on the fly from a starting song and keeps adding to it as you
 //! play. yt-dlp reads it from the watch page's side panel, which can go on
 //! for a very long time, so we always download a bounded batch
-//! ([`MIX_BATCH`] songs). A `playlist?list=RD…` link has no starting song in
+//! ([`MIX_BATCH`] songs). The downloader reads that batch first, with a time
+//! limit, and then downloads the songs one by one (see downloader.rs). A `playlist?list=RD…` link has no starting song in
 //! it, but for the common kinds the song id is part of the list id
 //! (`RD<id>`, `RDAMVM<id>`, `RDMM<id>`), so we rebuild the watch link from it.
 
