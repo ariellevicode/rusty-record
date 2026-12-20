@@ -27,7 +27,7 @@ finish() {
     # Artifacts can be hard to open, so show the app's own log lines and any
     # crash right here in the job log.
     echo "--- device log (app, crashes) ---"
-    grep -E "AndroidRuntime|FATAL|panicked|RustyRecord|rusty|RustStdoutStderr|Tauri|libc  |DEBUG   :|chromium|WebView|com\.rustyrecord" "$OUT/logcat.txt" | tail -n 150 || true
+    grep -E "AndroidRuntime|FATAL|Fatal|panicked|RustyRecord|rusty|RustStdoutStderr|Tauri|libc  |DEBUG   :|lmkd|Freezer|CachedAppOptimizer|ActivityManager|com\.rustyrecord" "$OUT/logcat.txt" | grep -v "MediaPlayerList\|PrefCtrlListHelper" | tail -n 300 || true
   fi
   echo "---"; cat "$OUT/results.txt"
   exit $FAILED
@@ -43,16 +43,31 @@ pid=$(adb shell pidof "$PKG" | tr -d '\r')
 [ -n "$pid" ] || { fail "app keeps running after start"; exit; }
 pass "app starts and keeps running"
 
-sock=""
-for _ in $(seq 1 20); do
-  sock=$(adb shell cat /proc/net/unix | tr -d '\r' | grep -o "webview_devtools_remote_$pid" | head -1 || true)
-  [ -n "$sock" ] && break
-  sleep 2
-done
-[ -n "$sock" ] || { fail "reach the app's WebView (DevTools)"; exit; }
-adb forward tcp:9222 "localabstract:$sock" >/dev/null
-WS=$(curl -s localhost:9222/json | jq -r '[.[] | select(.type == "page")][0].webSocketDebuggerUrl')
-cdp() { node "$HERE/cdp.mjs" "$WS" "$@"; }
+# The WebView can be recreated (or the app restarted by Android), so look up
+# the app's DevTools socket and page again whenever a call needs them.
+connect() {
+  local p sock ws
+  for _ in $(seq 1 15); do
+    p=$(adb shell pidof "$PKG" | tr -d '\r')
+    if [ -n "$p" ]; then
+      sock=$(adb shell cat /proc/net/unix | tr -d '\r' | grep -o "webview_devtools_remote_$p" | head -1 || true)
+      if [ -n "$sock" ]; then
+        adb forward --remove tcp:9222 >/dev/null 2>&1 || true
+        adb forward tcp:9222 "localabstract:$sock" >/dev/null
+        ws=$(curl -s --max-time 5 localhost:9222/json | jq -r '[.[] | select(.type == "page")][0].webSocketDebuggerUrl // empty' 2>/dev/null || true)
+        if [ -n "$ws" ]; then WS=$ws; return 0; fi
+      fi
+    fi
+    sleep 2
+  done
+  return 1
+}
+cdp() {
+  node "$HERE/cdp.mjs" "$WS" "$@" 2>/dev/null && return 0
+  echo "(reconnecting to the app's WebView; app pid now: $(adb shell pidof "$PKG" | tr -d '\r'))" >&2
+  connect && node "$HERE/cdp.mjs" "$WS" "$@"
+}
+connect || { fail "reach the app's WebView (DevTools)"; exit; }
 
 n=0
 for _ in $(seq 1 30); do
@@ -99,10 +114,14 @@ if adb push "$TONE" "$music/test/Test Tone - Sine 440.wav" >/dev/null; then
   else
     fail "keeps playing after leaving the app: $(echo "$st" | jq -c '{playing, position}')"
   fi
+  # What Android's media system shows for the app's session (3 = playing, 2 = paused).
+  session_state() { adb shell dumpsys media_session | tr -d '\r' | awk '/com.rustyrecord.app/{f=1} f && /state=PlaybackState/{match($0, /state=[0-9]+/); print substr($0, RSTART+6, RLENGTH-6); exit}'; }
   adb shell input keyevent KEYCODE_MEDIA_PAUSE; sleep 2
-  [ "$(cdp invoke get_player_state | jq .playing)" = "false" ] && pass "headset pause button" || fail "headset pause button"
+  [ "$(session_state)" = "2" ] && pass "headset pause button" || fail "headset pause button (session state $(session_state))"
   adb shell input keyevent KEYCODE_MEDIA_PLAY; sleep 2
-  [ "$(cdp invoke get_player_state | jq .playing)" = "true" ] && pass "headset play button" || fail "headset play button"
+  [ "$(session_state)" = "3" ] && pass "headset play button" || fail "headset play button (session state $(session_state))"
+  p2=$(adb shell pidof "$PKG" | tr -d '\r')
+  [ "$p2" = "$pid" ] && pass "app process survives pause/play in the background" || fail "app process survives pause/play in the background (pid $pid, now '$p2')"
   adb shell input keyevent KEYCODE_MEDIA_PAUSE; sleep 1
   adb shell am start -n "$PKG/.MainActivity" >/dev/null; sleep 2
 else
