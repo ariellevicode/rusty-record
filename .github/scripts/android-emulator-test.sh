@@ -23,6 +23,12 @@ finish() {
     echo "FAIL: a crash shows in the device log" | tee -a "$OUT/results.txt"
     FAILED=1
   fi
+  if [ "$FAILED" != 0 ]; then
+    # Artifacts can be hard to open, so show the app's own log lines and any
+    # crash right here in the job log.
+    echo "--- device log (app, crashes) ---"
+    grep -E "AndroidRuntime|FATAL|panicked|RustyRecord|rusty|RustStdoutStderr|Tauri|libc  |DEBUG   :|chromium|WebView|com\.rustyrecord" "$OUT/logcat.txt" | tail -n 150 || true
+  fi
   echo "---"; cat "$OUT/results.txt"
   exit $FAILED
 }
