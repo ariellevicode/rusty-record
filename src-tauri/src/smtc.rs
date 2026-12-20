@@ -269,8 +269,9 @@ fn apply(smtc: &SystemMediaTransportControls, m: Msg) -> windows::core::Result<(
                     }
                     if let Some(thumb) = t.thumb.filter(|p| std::path::Path::new(p).is_file()) {
                         // A missing or unreadable cover shouldn't hide the title.
-                        if let Ok(r) = cover(&thumb) {
-                            du.SetThumbnail(&r)?;
+                        match cover(&thumb) {
+                            Ok(r) => du.SetThumbnail(&r)?,
+                            Err(e) => eprintln!("media overlay: can't use cover {thumb}: {e}"),
                         }
                     }
                     du.Update()?;
@@ -283,6 +284,9 @@ fn apply(smtc: &SystemMediaTransportControls, m: Msg) -> windows::core::Result<(
 
 /// Hand Windows a reference to the cover file; it reads it lazily itself.
 fn cover(path: &str) -> windows::core::Result<RandomAccessStreamReference> {
+    // StorageFile only accepts backslashes; paths can come with forward ones
+    // (e.g. a download folder typed as "D:/Music").
+    let path = path.replace('/', "\\");
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.join()?;
     RandomAccessStreamReference::CreateFromFile(&file)
 }
@@ -319,7 +323,11 @@ mod tests {
         assert!(smtc.IsNextEnabled()? && smtc.IsPreviousEnabled()?);
         assert_eq!(smtc.PlaybackStatus()?, MediaPlaybackStatus::Closed);
 
+        // Mixed slashes on purpose, as paths can arrive that way.
         let cover = concat!(env!("CARGO_MANIFEST_DIR"), "/icons/128x128.png").to_string();
+        if let Err(e) = super::cover(&cover) {
+            panic!("cover {cover} can't be read: {e}");
+        }
         let s = song("Test Song ✓", "Test Artist", Some(cover));
         apply(&smtc, Msg::Track(Some(Track { title: s.title.clone(), artist: s.artist.clone(), thumb: s.thumb.clone() })))?;
         apply(&smtc, Msg::Playing(true))?;
