@@ -46,8 +46,15 @@ object YouTube {
         }
     }
 
-    /** One video, or every video in a playlist. */
-    fun list(url: String, playlist: Boolean): JSObject {
+    /** How long to keep paging through a Mix before going with what we have. */
+    private const val MIX_LOOKUP_MS = 60_000L
+
+    /**
+     * One video, or every video in a playlist. With [limit] (Mixes, which
+     * never end and repeat songs) it stops at that many different songs, or
+     * after a minute with whatever it found.
+     */
+    fun list(url: String, playlist: Boolean, limit: Int? = null): JSObject {
         init()
         val entries = JSArray()
         val out = JSObject()
@@ -59,16 +66,22 @@ object YouTube {
         val service = ServiceList.YouTube
         val info = PlaylistInfo.getInfo(service, url)
         out.put("title", info.name)
+        val max = limit ?: 5000
+        val deadline = System.currentTimeMillis() + MIX_LOOKUP_MS
+        val seen = HashSet<String>()
         var items = info.relatedItems
         var next: Page? = info.nextPage
-        var count = 0
         while (true) {
             for (item in items) {
+                if (seen.size >= max) break
+                if (!seen.add(item.url)) continue
                 entries.put(JSObject().put("url", item.url).put("title", item.name ?: ""))
-                count++
             }
-            if (next == null || count >= 5000) break
+            if (next == null || seen.size >= max) break
+            if (limit != null && seen.isNotEmpty() && System.currentTimeMillis() > deadline) break
             val page = PlaylistInfo.getMoreItems(service, url, next)
+            // A Mix page with nothing new means it's going round in circles.
+            if (limit != null && page.items.all { it.url in seen }) break
             items = page.items
             next = if (page.hasNextPage()) page.nextPage else null
         }

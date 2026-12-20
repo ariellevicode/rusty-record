@@ -55,7 +55,8 @@ pub struct Stream {
 
 /// Turns links into streams. Implemented per platform.
 pub trait Resolver {
-    fn list(&self, url: &str, playlist: bool) -> Result<Listing>;
+    /// `limit`: stop after this many songs (set for Mixes, which never end).
+    fn list(&self, url: &str, playlist: bool, limit: Option<u32>) -> Result<Listing>;
     fn stream(&self, url: &str) -> Result<Stream>;
 }
 
@@ -78,12 +79,28 @@ pub fn run(
         return done(0, 0, Some(format!("Can't create folder: {e}")), None);
     }
 
-    on_event(DlEvent::Status { job, msg: "Looking up the link…".into() });
-    let listing = match resolver.list(req.url, req.playlist) {
-        Ok(l) if l.entries.is_empty() => return done(0, 0, Some("Nothing to download at that link.".into()), l.title),
+    // Same link handling as the yt-dlp path: no tracking junk, "Just this
+    // song" means the song, and a Mix (endless) stops at a batch of songs.
+    let link = crate::links::prepare(req.url, req.playlist);
+    let is_mix = link.kind == crate::links::LinkKind::Mix && link.playlist;
+    let limit = is_mix.then_some(crate::links::MIX_BATCH);
+    on_event(DlEvent::Status {
+        job,
+        msg: if is_mix { "Reading the Mix…" } else { "Looking up the link…" }.into(),
+    });
+    let mut listing = match resolver.list(&link.url, link.playlist, limit) {
         Ok(l) => l,
         Err(e) => return done(0, 0, Some(friendly_error(&format!("{e:#}"))), None),
     };
+    // A Mix repeats songs; keep each once, and never more than asked for.
+    let mut seen = std::collections::HashSet::new();
+    listing.entries.retain(|e| seen.insert(e.url.clone()));
+    if let Some(n) = limit {
+        listing.entries.truncate(n as usize);
+    }
+    if listing.entries.is_empty() {
+        return done(0, 0, Some("Nothing to download at that link.".into()), listing.title);
+    }
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(20))
@@ -320,7 +337,7 @@ mod tests {
 
     struct Fake(String);
     impl Resolver for Fake {
-        fn list(&self, url: &str, _playlist: bool) -> Result<Listing> {
+        fn list(&self, url: &str, _playlist: bool, _limit: Option<u32>) -> Result<Listing> {
             Ok(Listing {
                 title: Some("Mix".into()),
                 entries: vec![Entry { url: url.into(), title: "Song".into() }, Entry { url: "bad".into(), title: "Gone".into() }],
@@ -374,6 +391,61 @@ mod tests {
             e => panic!("unexpected {e:?}"),
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Records what `list` was asked, and returns an endless-looking Mix.
+    #[derive(Default)]
+    struct Lister(Mutex<Vec<(String, bool, Option<u32>)>>);
+    impl Resolver for Lister {
+        fn list(&self, url: &str, playlist: bool, limit: Option<u32>) -> Result<Listing> {
+            self.0.lock().unwrap().push((url.into(), playlist, limit));
+            // 80 songs, each twice, like a Mix that repeats itself.
+            let entries = (0..160)
+                .map(|i| Entry { url: format!("https://www.youtube.com/watch?v=song{:05}", i % 80), title: String::new() })
+                .collect();
+            Ok(Listing { title: Some("Mix - Seed".into()), entries })
+        }
+        fn stream(&self, _url: &str) -> Result<Stream> {
+            bail!("offline")
+        }
+    }
+
+    const SHARE_LINK: &str = "https://youtube.com/playlist?list=RD_e2zsZGYQ_g&playnext=1&si=bei-VhAwlzO-i2pv";
+
+    fn run_lister(url: &str, playlist: bool) -> (Lister, Vec<DlEvent>) {
+        let dir = std::env::temp_dir().join(format!("rr-direct-mix-{}", std::process::id()));
+        let lister = Lister::default();
+        let events = Mutex::new(Vec::new());
+        run(
+            Request { job: 1, url, playlist, out_dir: &dir },
+            &lister,
+            &CancelHandle::default(),
+            &|e| events.lock().unwrap().push(e),
+            &mut |_| {},
+        );
+        let _ = fs::remove_dir_all(&dir);
+        (lister, events.into_inner().unwrap())
+    }
+
+    #[test]
+    fn mix_is_cleaned_and_capped() {
+        let (lister, events) = run_lister(SHARE_LINK, true);
+        let asked = lister.0.into_inner().unwrap();
+        assert_eq!(asked, vec![("https://www.youtube.com/watch?v=_e2zsZGYQ_g&list=RD_e2zsZGYQ_g".into(), true, Some(50))]);
+        // 50 different songs tried, none twice.
+        let tried: Vec<_> = events.iter().filter_map(|e| match e {
+            DlEvent::Progress { index, count, .. } => Some((*index, *count)),
+            _ => None,
+        }).collect();
+        assert_eq!(tried.len(), 50);
+        assert!(tried.iter().all(|&(_, c)| c == 50));
+    }
+
+    #[test]
+    fn just_this_song_from_a_mix() {
+        let (lister, _) = run_lister(SHARE_LINK, false);
+        let asked = lister.0.into_inner().unwrap();
+        assert_eq!(asked, vec![("https://www.youtube.com/watch?v=_e2zsZGYQ_g".into(), false, None)]);
     }
 
     #[test]

@@ -63,6 +63,7 @@ fn plugin_err(e: PluginInvokeError) -> anyhow::Error {
 struct ListArgs<'a> {
     url: &'a str,
     playlist: bool,
+    limit: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -71,8 +72,8 @@ struct StreamArgs<'a> {
 }
 
 impl Resolver for Mobile {
-    fn list(&self, url: &str, playlist: bool) -> Result<Listing> {
-        self.0.run_mobile_plugin("list", ListArgs { url, playlist }).map_err(plugin_err)
+    fn list(&self, url: &str, playlist: bool, limit: Option<u32>) -> Result<Listing> {
+        self.0.run_mobile_plugin("list", ListArgs { url, playlist, limit }).map_err(plugin_err)
     }
     fn stream(&self, url: &str) -> Result<Stream> {
         self.0.run_mobile_plugin("stream", StreamArgs { url }).map_err(plugin_err)
