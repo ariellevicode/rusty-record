@@ -7,6 +7,7 @@ set -uo pipefail
 APK="$1"
 OUT="$2"
 TONE="$3"
+TONE_M4A="${4:-}"
 PKG=com.rustyrecord.app
 HERE="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$OUT"
@@ -90,8 +91,10 @@ music=$(echo "$info" | jq -r .musicDir)
 echo "music folder: $music"
 adb shell mkdir -p "'$music/test'"
 if adb push "$TONE" "$music/test/Test Tone - Sine 440.wav" >/dev/null; then
+  want=1
+  if [ -n "$TONE_M4A" ] && adb push "$TONE_M4A" "$music/test/Test Tone - Sine 660.m4a" >/dev/null; then want=2; fi
   added=$(cdp invoke import_folder "$(jq -nc --arg p "$music/test" '{path: $p}')")
-  [ "$added" = "1" ] && pass "import a song file" || fail "import a song file (got $added)"
+  [ "$added" = "$want" ] && pass "import song files ($want)" || fail "import song files (got $added, wanted $want)"
   id=$(cdp invoke get_songs | jq '.[] | select(.title == "Sine 440") | .id')
   cdp invoke play_songs "{\"ids\":[$id],\"start\":0}" >/dev/null
   sleep 5
@@ -130,6 +133,15 @@ if adb push "$TONE" "$music/test/Test Tone - Sine 440.wav" >/dev/null; then
   [ "$(playing)" = "true" ] && pass "headset play button" || fail "headset play button"
   p2=$(adb shell pidof "$PKG" | tr -d '\r')
   [ "$p2" = "$pid" ] && pass "app process survives pause/play in the background" || fail "app process survives pause/play in the background (pid $pid, now '$p2')"
+  if [ "$want" = 2 ]; then
+    m4a=$(cdp invoke get_songs | jq '.[] | select(.title == "Sine 660") | .id')
+    cdp invoke play_songs "{\"ids\":[$m4a],\"start\":0}" >/dev/null
+    sleep 5
+    st=$(cdp invoke get_player_state)
+    [ "$(echo "$st" | jq '.playing and .position > 2 and .error == null')" = "true" ] \
+      && pass "M4A song plays (the format YouTube downloads use)" \
+      || fail "M4A song plays: $(echo "$st" | jq -c '{playing, position, error}')"
+  fi
   adb shell input keyevent KEYCODE_MEDIA_PAUSE; sleep 1
   adb shell am start -n "$PKG/.MainActivity" >/dev/null; sleep 2
 else

@@ -91,6 +91,9 @@ jobs:
               frames += struct.pack("<hh", v, v)
           w.writeframes(bytes(frames)); w.close()
           PY
+          # YouTube downloads arrive as M4A (AAC), so test that format too.
+          command -v ffmpeg >/dev/null || { sudo apt-get update -q && sudo apt-get install -yq ffmpeg; }
+          ffmpeg -loglevel error -i /tmp/tone.wav -af "asetrate=44100*1.5,aresample=44100" -c:a aac -b:a 128k /tmp/tone.m4a
 
       - name: Enable KVM
         run: |
@@ -110,7 +113,7 @@ jobs:
           target: default
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-boot-anim -camera-back none
-          script: bash .github/scripts/android-emulator-test.sh "$RUNNER_TEMP/test.apk" emulator-results /tmp/tone.wav
+          script: bash .github/scripts/android-emulator-test.sh "$RUNNER_TEMP/test.apk" emulator-results /tmp/tone.wav /tmp/tone.m4a
 
       - name: Upload results
         if: always()
