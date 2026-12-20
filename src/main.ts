@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
-import { api, cover, esc, fmtLong, fmtTime, normalizePlayer } from "./api";
+import { api, cover, esc, fmtLong, fmtTime, nextRepeat, normalizePlayer, repeatButtonAttrs } from "./api";
 import type { DlEvent, Info, Playlist, PlayerState, Settings, Song } from "./api";
 import { icon } from "./icons";
 
@@ -68,6 +68,7 @@ async function mini() {
             <button class="icon" data-a="prev" title="Previous">${icon("prev")}</button>
             <button class="icon play" data-a="toggle" title="Play/Pause">${icon(st.playing ? "pause" : "play")}</button>
             <button class="icon" data-a="next" title="Next">${icon("next")}</button>
+            <button ${repeatButtonAttrs(st.repeat)} data-a="repeat">${icon("repeat")}</button>
           </div>
           <div class="pbar"><div style="width:${pct}%"></div></div>
         </div>
@@ -82,7 +83,8 @@ async function mini() {
   app.addEventListener("click", (e) => {
     const b = (e.target as HTMLElement).closest("button");
     if (!b) return;
-    if (b.dataset.a) api.cmd(b.dataset.a);
+    if (b.dataset.a === "repeat") api.cmd("repeat", nextRepeat(st.repeat));
+    else if (b.dataset.a) api.cmd(b.dataset.a);
     if (b.dataset.w === "main") api.openMain();
     if (b.dataset.w === "close") api.toggleMini();
   });
@@ -90,7 +92,7 @@ async function mini() {
   let lastKey = "";
   await listen<PlayerState>("player-state", (ev) => {
     st = normalizePlayer(ev.payload);
-    const key = `${st.current?.id}|${st.playing}`;
+    const key = `${st.current?.id}|${st.playing}|${st.repeat}`;
     if (key !== lastKey) {
       lastKey = key;
       draw();
@@ -589,7 +591,6 @@ async function saveSettings(patch: Partial<Settings>) {
 function renderBar() {
   const p = S.player;
   const s = p?.current;
-  const repeatIcon = p?.repeat === "one" ? "repeatOne" : "repeat";
   $(".bar").innerHTML = `
     <div class="now">
       <div class="c" ${coverStyle(s)}></div>
@@ -604,7 +605,7 @@ function renderBar() {
         <button class="icon" data-p="prev" title="Previous">${icon("prev")}</button>
         <button class="icon play" data-p="toggle" title="Play/Pause (Space)">${icon(p?.playing ? "pause" : "play")}</button>
         <button class="icon" data-p="next" title="Next">${icon("next")}</button>
-        <button class="icon ${p && p.repeat !== "off" ? "on" : ""}" data-p="repeat" title="Repeat: ${p?.repeat ?? "off"}">${icon(repeatIcon)}</button>
+        <button ${repeatButtonAttrs(p?.repeat)} data-p="repeat">${icon("repeat")}</button>
       </div>
       <div class="seek">
         <span id="pos">${fmtTime(p?.position ?? 0)}</span>
@@ -825,7 +826,7 @@ function wireEvents() {
     if (p) {
       const st = S.player;
       if (p === "shuffle") return api.cmd("shuffle", st?.shuffle ? 0 : 1);
-      if (p === "repeat") return api.cmd("repeat", st?.repeat === "off" ? 1 : st?.repeat === "all" ? 2 : 0);
+      if (p === "repeat") return api.cmd("repeat", nextRepeat(st?.repeat));
       if (p === "queue") return go(S.view.kind === "queue" ? { kind: "library" } : { kind: "queue" });
       if (p === "mini") return api.toggleMini();
       if (p === "mute") {
@@ -1053,6 +1054,9 @@ function wireEvents() {
       deleteSongs([...S.sel].map((i) => S.list[i]).filter(Boolean));
     } else if (e.key === "Enter" && S.sel.size === 1) {
       playFromList([...S.sel][0]);
+    } else if (e.key.toLowerCase() === "r" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      // R: repeat off → repeat all → loop this song.
+      api.cmd("repeat", nextRepeat(S.player?.repeat));
     } else if (e.ctrlKey && e.key === "ArrowRight") {
       api.cmd("next");
     } else if (e.ctrlKey && e.key === "ArrowLeft") {

@@ -11,7 +11,7 @@ use crate::ui;
 use anyhow::{anyhow, Result};
 use rr_core::direct::{Listing, Resolver, Stream};
 use rr_core::player::Cmd;
-use rr_core::{Player, PlayerState};
+use rr_core::{Player, PlayerState, Repeat};
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -100,6 +100,8 @@ struct NowPlaying {
     cover: Option<String>,
     position: f64,
     duration: f64,
+    /// 0 off, 1 repeat all, 2 repeat one (loop the current song).
+    repeat: i64,
 }
 
 /// Last thing sent to the notification, and when.
@@ -117,6 +119,7 @@ pub fn on_player_change(st: &PlayerState) {
         cover: st.current.as_ref().and_then(|s| s.thumb.clone()),
         position: st.position,
         duration: st.duration,
+        repeat: st.repeat.index(),
     };
     let mut last = LAST.lock().unwrap();
     let send = match last.as_ref() {
@@ -126,6 +129,7 @@ pub fn on_player_change(st: &PlayerState) {
                 && prev.playing == np.playing
                 && prev.title == np.title
                 && prev.cover == np.cover
+                && prev.repeat == np.repeat
                 && (prev.duration - np.duration).abs() < 0.5;
             // While playing, Android moves the seek bar by itself; only a seek
             // makes the position jump away from where it expects.
@@ -162,6 +166,10 @@ pub extern "system" fn Java_com_rustyrecord_app_RrNative_action(
         4 => Cmd::Next,
         5 => Cmd::Prev,
         6 => Cmd::Seek(value),
+        // The repeat button on the notification (-1 = next mode), or a mode
+        // set by a Bluetooth device / Android Auto. Saved by ui::on_player_change.
+        8 if value < 0.0 => Cmd::Repeat(p.state().repeat.cycle()),
+        8 => Cmd::Repeat(Repeat::from_index(value as i64)),
         _ => return,
     };
     p.send(cmd);

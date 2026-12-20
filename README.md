@@ -7,7 +7,7 @@ A tiny, offline-first music player for Windows. Paste a YouTube link (a song or 
 - **Offline playback** of everything you've downloaded or imported (m4a, mp3, flac, wav, ogg).
 - **Download from YouTube**: one song, or a whole playlist (unlisted playlists work too). Downloading a YouTube playlist automatically creates a matching playlist here. Downloading the same playlist again later adds only the new songs. YouTube Mix links (`list=RD…`) work too: a Mix has no end, so the first 50 songs are downloaded into a "Mix - <song>" playlist.
 - **Playlists**: create, rename, delete, drag to reorder, and drag songs onto a playlist in the sidebar.
-- **Playback**: shuffle, repeat (all/one), a play queue with "play next" and "add to queue", seek, volume and mute.
+- **Playback**: shuffle, repeat (the repeat button goes off → repeat all → loop the current song, shown with a "1"; also on the mini player, the Android notification and the Windows media overlay), a play queue with "play next" and "add to queue", seek, volume and mute.
 - **Mini player** you can turn on and off that stays on top of other windows (button in the bottom right, or from the tray).
 - **Media keys** (play/pause, next, previous) work even while the window is closed.
 - **Windows media overlay**: the current song, artist and cover show in the volume flyout, quick settings and lock screen, with working play/pause, next and previous buttons, even while the window is closed.
@@ -15,7 +15,7 @@ A tiny, offline-first music player for Windows. Paste a YouTube link (a song or 
 - **Customization**: dark/light theme, accent colour, download folder, and tray behaviour.
 - **Songs live next to the app**: downloads go to a `Songs` folder inside the install folder (`%LOCALAPPDATA%\Rusty Record\Songs` for the normal installer). Uninstalling or updating leaves that folder alone. If the install folder isn't writable (e.g. the MSI under Program Files), downloads go to `Music\Rusty Record` instead. You can pick any other folder in Settings.
 - **Import** a folder of music you already have.
-- Search, multi-select (Ctrl/Shift-click, Ctrl+A), and keyboard shortcuts (Space, Ctrl+F, Enter, Delete, Ctrl+←/→).
+- Search, multi-select (Ctrl/Shift-click, Ctrl+A), and keyboard shortcuts (Space, R for repeat, Ctrl+F, Enter, Delete, Ctrl+←/→).
 
 ## Why it's light on RAM
 

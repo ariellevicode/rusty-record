@@ -43,6 +43,12 @@ button.danger { color: var(--danger); }
 button.icon { background: none; border: none; padding: 6px; border-radius: 50%; line-height: 0; color: var(--fg2); }
 button.icon:hover { color: var(--fg); background: var(--bg3); }
 button.icon.on { color: var(--accent); }
+/* Repeat one (loop this song): a small "1" on the repeat icon. */
+button.icon.repeat { position: relative; }
+button.icon.repeat.one::after {
+  content: "1"; position: absolute; top: 1px; right: 0; min-width: 12px; height: 12px; padding: 0 2px;
+  border-radius: 6px; background: var(--accent); color: var(--bg); font: 700 9px/12px system-ui, sans-serif; text-align: center;
+}
 button:disabled { opacity: 0.5; cursor: default; }
 input[type="text"], input[type="search"], select {
   background: var(--bg2);
@@ -218,5 +224,6 @@ svg { width: 20px; height: 20px; fill: currentColor; }
 .phone .toast { bottom: 130px; }
 .phone button { min-height: 36px; }
 @media (max-width: 380px) {
-  .phone .ctrls [data-p="shuffle"], .phone .ctrls [data-p="repeat"] { display: none; }
+  /* Narrow phones: keep the repeat (loop) button, drop shuffle for room. */
+  .phone .ctrls [data-p="shuffle"] { display: none; }
 }

@@ -21,6 +21,25 @@ export interface Playlist {
 
 export type Repeat = "off" | "all" | "one";
 
+/** One press of the repeat button: off → repeat all → repeat one (loop this song) → off.
+ *  The number is what the `repeat` player command takes. */
+export const nextRepeat = (r: Repeat | undefined): number => (r === "all" ? 2 : r === "one" ? 0 : 1);
+
+/** Tooltip for the repeat button: what it does now, and what a press does. */
+export const repeatTitle = (r: Repeat | undefined): string =>
+  r === "one"
+    ? "Looping this song. Click to turn repeat off (R)"
+    : r === "all"
+      ? "Repeating all. Click to loop this song (R)"
+      : "Repeat is off. Click to repeat all (R)";
+
+/** The repeat button, with a "1" badge while it loops the current song. */
+export const repeatButtonAttrs = (r: Repeat | undefined): string => {
+  const title = repeatTitle(r);
+  const cls = `icon repeat${r && r !== "off" ? " on" : ""}${r === "one" ? " one" : ""}`;
+  return `class="${cls}" title="${title}" aria-label="${title}"`;
+};
+
 export interface PlayerState {
   current: Song | null;
   playing: boolean;

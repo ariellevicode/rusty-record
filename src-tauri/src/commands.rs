@@ -192,13 +192,11 @@ pub fn player_cmd(st: State<AppState>, action: String, value: Option<f64>) -> R<
             Cmd::Shuffle(v != 0.0)
         }
         "repeat" => {
-            let r = match v as i64 {
-                1 => Repeat::All,
-                2 => Repeat::One,
-                _ => Repeat::Off,
-            };
-            st.settings.lock().unwrap().repeat = r.as_str().into();
-            st.save_settings();
+            // 0 off, 1 repeat all, 2 repeat one (loop the current song).
+            let r = Repeat::from_index(v as i64);
+            if st.settings.lock().unwrap().sync_repeat(r) {
+                st.save_settings();
+            }
             Cmd::Repeat(r)
         }
         other => return Err(format!("unknown action {other}")),
@@ -392,6 +390,7 @@ pub fn get_settings(st: State<AppState>) -> Settings {
 #[tauri::command]
 pub fn save_settings(app: AppHandle, st: State<AppState>, settings: Settings) -> R<()> {
     let old = st.settings.lock().unwrap().clone();
+    let settings = settings.keeping_player_fields(&old);
     *st.settings.lock().unwrap() = settings.clone();
     st.save_settings();
     if old.media_keys != settings.media_keys {

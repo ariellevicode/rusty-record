@@ -38,6 +38,14 @@ pub fn on_player_change(app: &AppHandle, st: &PlayerState) {
             let _ = tray.set_tooltip(Some(tip));
         }
     }
+    // Remember the repeat mode however it was changed (the Windows media
+    // overlay and Android's media controls talk to the player directly).
+    if let Some(state) = app.try_state::<AppState>() {
+        let changed = state.settings.lock().map(|mut s| s.sync_repeat(st.repeat)).unwrap_or(false);
+        if changed {
+            state.save_settings();
+        }
+    }
     #[cfg(target_os = "android")]
     crate::mobile::on_player_change(st);
     #[cfg(windows)]

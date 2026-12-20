@@ -31,6 +31,8 @@ class PlaybackArgs {
     var cover: String? = null
     var position: Double = 0.0
     var duration: Double = 0.0
+    /** 0 off, 1 repeat all, 2 repeat one (loop the current song). */
+    var repeat: Int = 0
 }
 
 /**
@@ -102,7 +104,7 @@ class RrPlugin(private val activity: Activity) : Plugin(activity) {
             activity.applicationContext,
             NowPlaying(
                 a.active, a.playing, a.title, a.artist, a.cover,
-                (a.position * 1000).toLong(), (a.duration * 1000).toLong(),
+                (a.position * 1000).toLong(), (a.duration * 1000).toLong(), a.repeat,
             ),
         )
         invoke.resolve()
