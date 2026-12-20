@@ -18,7 +18,7 @@ warn() { echo "WARN: $*" | tee -a "$OUT/results.txt"; }
 shot() { adb exec-out screencap -p > "$OUT/$1.png" 2>/dev/null || true; }
 finish() {
   shot final
-  adb logcat -d > "$OUT/logcat.txt" 2>/dev/null || true
+  adb logcat -d -b main,system,crash,events > "$OUT/logcat.txt" 2>/dev/null || true
   if grep -q "FATAL EXCEPTION\|panicked at" "$OUT/logcat.txt"; then
     echo "FAIL: a crash shows in the device log" | tee -a "$OUT/results.txt"
     FAILED=1
@@ -27,7 +27,12 @@ finish() {
     # Artifacts can be hard to open, so show the app's own log lines and any
     # crash right here in the job log.
     echo "--- device log (app, crashes) ---"
-    grep -E "AndroidRuntime|FATAL|Fatal|panicked|RustyRecord|rusty|RustStdoutStderr|Tauri|libc  |DEBUG   :|lmkd|Freezer|CachedAppOptimizer|ActivityManager|com\.rustyrecord" "$OUT/logcat.txt" | grep -v "MediaPlayerList\|PrefCtrlListHelper" | tail -n 300 || true
+    echo "- how the app's process ended, if it did:"
+    grep -E "com\.rustyrecord\.app" "$OUT/logcat.txt" | grep -iE "died|kill|anr|crash|not responding|lowmem|lmkd|Start proc|frozen|freez" | head -n 60 || true
+    echo "- crashes and app output:"
+    grep -E "AndroidRuntime|Fatal signal|FATAL|panicked|DEBUG   :|RustStdoutStderr|RustyRecord" "$OUT/logcat.txt" | head -n 150 || true
+    echo "- ANR reports:"
+    grep -E "ANR in |Reason: " "$OUT/logcat.txt" | head -n 20 || true
   fi
   echo "---"; cat "$OUT/results.txt"
   exit $FAILED
@@ -36,6 +41,7 @@ trap finish EXIT
 
 adb install -r "$APK" || { fail "install the APK"; exit; }
 pass "install the APK"
+adb logcat -G 16M >/dev/null 2>&1 || true
 adb logcat -c
 adb shell am start -W -n "$PKG/.MainActivity"
 sleep 15
