@@ -229,6 +229,7 @@ fn init(player: &Player, enabled: bool) -> windows::core::Result<(HWND, SystemMe
         smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed)?;
         smtc.SetIsEnabled(enabled)?;
 
+        let repeat_player = player.clone();
         let player = player.clone();
         smtc.ButtonPressed(&TypedEventHandler::<
             SystemMediaTransportControls,
@@ -249,13 +250,12 @@ fn init(player: &Player, enabled: bool) -> windows::core::Result<(HWND, SystemMe
 
         // A repeat button outside the app (Windows or a media-control app).
         // The player's next state snapshot sets the overlay's mode back.
-        let player = player.clone();
         smtc.AutoRepeatModeChangeRequested(&TypedEventHandler::<
             SystemMediaTransportControls,
             AutoRepeatModeChangeRequestedEventArgs,
         >::new(move |_, args| {
             let mode = args.ok()?.RequestedAutoRepeatMode()?;
-            player.send(Cmd::Repeat(repeat_from_mode(mode)));
+            repeat_player.send(Cmd::Repeat(repeat_from_mode(mode)));
             Ok(())
         }))?;
 
