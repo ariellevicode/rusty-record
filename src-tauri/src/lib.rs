@@ -1,11 +1,13 @@
 //! Rusty Record desktop shell: wires the `rr-core` engine to Tauri windows,
-//! the system tray and media keys.
+//! the system tray, media keys and (on Windows) the system media overlay.
 //!
 //! RAM strategy: the audio engine lives in a plain Rust thread. Minimizing or
 //! closing the window *destroys* the webview (not just hides it), so while
 //! music plays in the background only the Rust process + tray icon remain.
 
 mod commands;
+#[cfg(windows)]
+mod smtc;
 mod state;
 mod ui;
 #[cfg(desktop)]

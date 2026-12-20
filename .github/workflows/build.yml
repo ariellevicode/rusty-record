@@ -56,6 +56,11 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Talks to the real Windows media overlay (after the build, which makes
+      # the frontend files the app crate needs to compile).
+      - name: Test Windows media overlay
+        run: cargo test -p rusty-record --lib smtc
+
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
