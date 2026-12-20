@@ -36,6 +36,18 @@ jobs:
       - name: Test core
         run: cargo test -p rr-core
 
+      # Downloads a song with the real yt-dlp.exe through the app's own code,
+      # from a small server on this machine (no YouTube). Its name has a curly
+      # apostrophe and Hebrew in it: yt-dlp.exe prints such names in the
+      # Windows code page, which once broke every download with
+      # "[Errno 22] Invalid argument".
+      - name: Test download with the real yt-dlp.exe
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/yt-dlp.exe" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
+          "$RUNNER_TEMP/yt-dlp.exe" --version
+          RR_YTDLP="$RUNNER_TEMP/yt-dlp.exe" cargo test -p rr-core --test real_ytdlp -- --ignored --nocapture
+
       # Signed updater files (.sig) and latest.json are only made when the
       # TAURI_SIGNING_PRIVATE_KEY secret exists. Without it everything still
       # builds and releases, just without auto-update support for that version.

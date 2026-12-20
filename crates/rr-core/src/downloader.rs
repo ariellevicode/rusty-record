@@ -22,6 +22,9 @@ pub enum DlEvent {
     /// One song finished (it's in the library now).
     Item { job: u64, title: String },
     Done { job: u64, ok: u32, failed: u32, cancelled: bool, error: Option<String>, playlist_title: Option<String> },
+    /// What yt-dlp printed before it failed, sent just before a `Done` with an
+    /// error so the app can show it under "Details".
+    Log { job: u64, text: String },
 }
 
 /// Lets another thread cancel a running download.
@@ -165,6 +168,7 @@ pub fn run_with(
     let mut last_index = 0u32;
     let mut stalled = false;
     let mut last_line = String::new();
+    let mut said = Said::default();
     loop {
         let line = match lines.rx.recv_timeout(limits.stall) {
             Ok(l) => l,
@@ -179,6 +183,7 @@ pub fn run_with(
         if !line.trim().is_empty() {
             last_line = line.clone();
         }
+        said.note(&line);
         if let Some(mut p) = parse_progress(&line) {
             if let Some(t) = total {
                 // Songs are passed one by one, so yt-dlp doesn't number them.
@@ -239,15 +244,19 @@ pub fn run_with(
     } else {
         None
     };
+    if error.is_some() {
+        said.send(job, on_event);
+    }
     done(ok, failed, cancelled, error, playlist_title);
 }
 
 fn ytdlp_command(tools: &Tools) -> std::process::Command {
     let mut cmd = quiet_command(&tools.ytdlp);
+    // Ask for UTF-8 output. Otherwise yt-dlp writes song titles in the
+    // Windows code page (é, ’, Hebrew …), which isn't valid UTF-8. Not every
+    // line obeys (progress lines don't), so `read_lines` copes with any bytes.
     cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     cmd.args(["--no-config", "--newline", "--no-colors", "--ignore-errors", "--no-mtime"]);
-    // Always UTF-8 output. Otherwise yt-dlp.exe writes song titles in the
-    // Windows code page (é, ’, Hebrew …), which isn't valid UTF-8.
     cmd.args(["--encoding", "utf-8"]);
     if let Some(deno) = &tools.deno {
         cmd.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
@@ -297,6 +306,7 @@ fn list_mix(url: &str, tools: &Tools, cancel: &CancelHandle, job: u64, on_event:
     let mut errors: Vec<String> = Vec::new();
     let mut timed_out = false;
     let mut last_line = String::new();
+    let mut said = Said::default();
     loop {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let line = match lines.rx.recv_timeout(left.min(limits.stall)) {
@@ -310,6 +320,7 @@ fn list_mix(url: &str, tools: &Tools, cancel: &CancelHandle, job: u64, on_event:
         if !line.trim().is_empty() {
             last_line = line.clone();
         }
+        said.note(&line);
         if let Some(rest) = line.strip_prefix("RRID ") {
             let (id, t) = rest.split_once('|').unwrap_or((rest, ""));
             let id = id.trim();
@@ -337,6 +348,7 @@ fn list_mix(url: &str, tools: &Tools, cancel: &CancelHandle, job: u64, on_event:
     if !ids.is_empty() {
         return MixList::Found { ids, title };
     }
+    said.send(job, on_event);
     MixList::Failed(match errors.last() {
         Some(e) => friendly_error(e),
         None if timed_out => format!(
@@ -360,6 +372,36 @@ fn read_lines(pipe: impl std::io::Read + Send + 'static, tx: std::sync::mpsc::Se
             let _ = tx.send(line.trim_end_matches('\r').to_string());
         }
     })
+}
+
+/// The last lines yt-dlp printed (not our own progress lines), to show with
+/// an error so a failure can be looked into.
+#[derive(Default)]
+struct Said(std::collections::VecDeque<String>);
+
+impl Said {
+    const KEEP: usize = 40;
+
+    fn note(&mut self, line: &str) {
+        let line = line.trim_end();
+        if line.trim().is_empty() || line.starts_with("RRPROG") || line.starts_with("RRDONE ") || line.starts_with("RRID ") {
+            return;
+        }
+        if self.0.len() == Self::KEEP {
+            self.0.pop_front();
+        }
+        self.0.push_back(line.chars().take(500).collect());
+    }
+
+    fn text(&self) -> String {
+        self.0.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
+    }
+
+    fn send(&self, job: u64, on_event: &dyn Fn(DlEvent)) {
+        if !self.0.is_empty() {
+            on_event(DlEvent::Log { job, text: self.text() });
+        }
+    }
 }
 
 /// " (Last thing yt-dlp said: …)", so a stuck download says where it stuck.
@@ -713,6 +755,40 @@ esac
         let error = error.unwrap();
         assert!(error.contains("stopped answering"), "{error}");
         assert!(error.contains("Last thing yt-dlp said: [youtube] Extracting URL"), "{error}");
+    }
+
+    /// A failed download sends what yt-dlp printed (stderr included), just
+    /// before Done, so the app can show it under "Details".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failure_comes_with_what_ytdlp_said() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fake("said", "");
+        std::fs::write(
+            &f.tools.ytdlp,
+            "#!/bin/sh\necho '[youtube] Extracting URL'\necho 'RRPROG|1|1|5|10|NA|Song'\necho 'WARNING: something odd' >&2\necho 'ERROR: Unable to download video: [Errno 22] Invalid argument' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&f.tools.ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let events = std::cell::RefCell::new(Vec::new());
+        run_with(
+            Request { job: 7, url: "https://youtu.be/dQw4w9WgXcQ", playlist: false, out_dir: &f.dir },
+            &f.tools,
+            &CancelHandle::default(),
+            &|ev| events.borrow_mut().push(ev),
+            &mut |_| {},
+            Limits::default(),
+        );
+        let events = events.into_inner();
+        let n = events.len();
+        let DlEvent::Log { job, text } = &events[n - 2] else { panic!("no Log before Done: {events:?}") };
+        assert_eq!(*job, 7);
+        assert!(text.contains("[youtube] Extracting URL"), "{text}");
+        assert!(text.contains("WARNING: something odd"), "{text}");
+        assert!(text.contains("ERROR: Unable to download video: [Errno 22] Invalid argument"), "{text}");
+        assert!(!text.contains("RRPROG"), "{text}");
+        let DlEvent::Done { error, .. } = &events[n - 1] else { unreachable!() };
+        assert!(error.as_deref().unwrap().contains("Errno 22"));
     }
 
     /// A fake yt-dlp that leaves a helper running (like Deno) holding our
