@@ -15,6 +15,8 @@ import java.util.concurrent.Executors
 class ListArgs {
     lateinit var url: String
     var playlist: Boolean = false
+    /** Stop after this many songs (set for Mixes, which never end). */
+    var limit: Int? = null
 }
 
 @InvokeArg
@@ -76,7 +78,7 @@ class RrPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(ListArgs::class.java)
         net.execute {
             try {
-                invoke.resolve(YouTube.list(args.url, args.playlist))
+                invoke.resolve(YouTube.list(args.url, args.playlist, args.limit))
             } catch (e: Throwable) {
                 invoke.reject(describe(e))
             }
