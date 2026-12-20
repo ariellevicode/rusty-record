@@ -2,9 +2,13 @@
 
 use crate::state::{AppState, Job};
 use crate::ui;
-use rr_core::downloader::{self, CancelHandle, DlEvent, Request};
+#[cfg(not(target_os = "android"))]
+use rr_core::downloader;
+use rr_core::downloader::{CancelHandle, DlEvent, Request};
 use rr_core::player::Cmd;
-use rr_core::tools::{AutoUpdate, Tools};
+#[cfg(not(target_os = "android"))]
+use rr_core::tools::AutoUpdate;
+use rr_core::tools::Tools;
 use rr_core::{Playlist, PlayerState, Repeat, Settings, Song};
 use serde::Serialize;
 use std::cell::RefCell;
@@ -231,6 +235,8 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
 
             // 1. Make sure yt-dlp (+ Deno) are installed, and (at most once a
             //    day, only if no other download is using it) up to date.
+            //    Android has no yt-dlp: the app finds the streams itself.
+            #[cfg(not(target_os = "android"))]
             let tools = {
                 let _g = st.tools_lock.lock().unwrap();
                 let tools = Tools::ensure(&st.paths.bin, &|msg, f| {
@@ -251,6 +257,7 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
                 }
                 tools
             };
+            #[cfg(not(target_os = "android"))]
             let tools = match tools {
                 Ok(t) => t,
                 Err(err) => {
@@ -303,8 +310,14 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
                 }
                 ui::emit_ui(&app, "library-changed", ());
             };
-            downloader::run(Request { job, url: &url, playlist, out_dir: &out_dir }, &tools, &cancel, &on_event, &mut on_item);
-            st.ytdlp_running.fetch_sub(1, Ordering::SeqCst);
+            let req = Request { job, url: &url, playlist, out_dir: &out_dir };
+            #[cfg(not(target_os = "android"))]
+            {
+                downloader::run(req, &tools, &cancel, &on_event, &mut on_item);
+                st.ytdlp_running.fetch_sub(1, Ordering::SeqCst);
+            }
+            #[cfg(target_os = "android")]
+            rr_core::direct::run(req, &*app.state::<crate::mobile::Mobile>(), &cancel, &on_event, &mut on_item);
             st.jobs.lock().unwrap().remove(&job);
         })
         .map_err(e)?;
@@ -435,4 +448,16 @@ pub fn toggle_mini(app: AppHandle) {
 #[tauri::command]
 pub fn open_main_window(app: AppHandle) {
     ui::open_main(&app);
+}
+
+/// A link shared to the app from another app (Android's Share menu), once.
+#[tauri::command]
+pub fn take_shared_link(app: AppHandle) -> Option<String> {
+    #[cfg(target_os = "android")]
+    return crate::mobile::take_shared_link(&app);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        None
+    }
 }

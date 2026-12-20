@@ -169,3 +169,50 @@ svg { width: 20px; height: 20px; fill: currentColor; }
 ::-webkit-scrollbar { width: 10px; }
 ::-webkit-scrollbar-thumb { background: var(--bg3); border-radius: 5px; border: 2px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-thumb:hover { background: var(--fg3); background-clip: padding-box; border: 2px solid transparent; }
+
+/* ---------------- phones (Android app) ---------------- */
+.drawer-btn, .scrim { display: none; }
+.phone body { -webkit-tap-highlight-color: transparent; }
+.phone .desk, .phone [data-p="mini"], .phone [data-act="import"], .phone .right input[type="range"], .phone [data-p="mute"] { display: none; }
+.phone .app { grid-template-columns: 1fr; grid-template-rows: 1fr auto; position: relative; }
+.phone .drawer-btn { display: grid; position: absolute; top: 10px; left: 8px; z-index: 30; padding: 10px; }
+.phone .side { position: absolute; inset: 0 auto 0 0; width: min(280px, 82vw); z-index: 40; transform: translateX(-100%); transition: transform 0.2s ease; box-shadow: 0 0 30px #0009; }
+.phone .scrim { position: absolute; inset: 0; z-index: 35; background: #0007; }
+.phone .app.drawer-open .side { transform: none; }
+.phone .app.drawer-open .scrim { display: block; }
+.phone .nav { padding: 12px 12px; font-size: 15px; }
+.phone .head { padding: 14px 14px 10px 58px; gap: 12px; align-items: center; }
+.phone .head .art { width: 72px; height: 72px; }
+.phone .head .art svg { width: 32px; height: 32px; }
+.phone .head h1 { font-size: 21px; }
+.phone .toolbar { padding: 0 12px 10px; flex-wrap: wrap; }
+.phone .toolbar input[type="search"] { max-width: none; flex-basis: 100%; }
+.phone .scroll { padding: 0 6px 16px; }
+.phone .row { grid-template-columns: 44px 1fr 40px; gap: 0 12px; padding: 6px 8px; }
+.phone .row .n, .phone .row .d, .phone .row.hdr { display: none; }
+.phone .row .c { width: 44px; height: 44px; }
+.phone .row .a { grid-column: 2; grid-row: 2; font-size: 12px; align-self: start; }
+.phone .row .t { grid-column: 2; grid-row: 1; align-self: end; }
+.phone .row .c { grid-row: 1 / span 2; }
+.phone .row .more { grid-column: 3; grid-row: 1 / span 2; opacity: 1; padding: 10px; }
+.phone .row:hover { background: none; }
+.phone .row.sel, .phone .row:active { background: var(--bg3); }
+.phone .bar { grid-template-columns: 1fr auto; grid-template-rows: auto auto; gap: 4px 10px; padding: 8px 12px 10px; }
+.phone .center { display: contents; }
+.phone .now { grid-column: 1; grid-row: 1; }
+.phone .now .c { width: 46px; height: 46px; }
+.phone .ctrls { grid-column: 2; grid-row: 1; gap: 2px; }
+.phone .ctrls .icon { padding: 9px; }
+.phone .seek { grid-column: 1 / -1; grid-row: 2; }
+.phone .right { display: none; }
+.phone .card { margin: 0 6px 12px; padding: 14px; }
+.phone .field { flex-wrap: wrap; }
+.phone .path { max-width: 100%; white-space: normal; word-break: break-all; }
+.phone .dl-input input { font-size: 16px; padding: 10px; }
+.phone .modal { width: min(380px, 92vw); }
+.phone .menu .mi { padding: 12px 12px; font-size: 15px; }
+.phone .toast { bottom: 130px; }
+.phone button { min-height: 36px; }
+@media (max-width: 380px) {
+  .phone .ctrls [data-p="shuffle"], .phone .ctrls [data-p="repeat"] { display: none; }
+}

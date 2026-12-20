@@ -457,7 +457,7 @@ fn parse_progress(line: &str) -> Option<(String, u32, u32, f32)> {
     Some((title, index, count, percent))
 }
 
-fn friendly_error(e: &str) -> String {
+pub(crate) fn friendly_error(e: &str) -> String {
     let lower = e.to_lowercase();
     if lower.contains(" rdmm") {
         "This Mix couldn't be opened. Personal mixes (\"My Mix\") need a sign-in; try the Mix link from a song instead.".into()
