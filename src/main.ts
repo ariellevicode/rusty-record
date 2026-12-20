@@ -120,6 +120,8 @@ interface Job {
   percent: number;
   status: "running" | "done" | "failed" | "cancelled";
   ok: number;
+  /** What yt-dlp printed, when the download failed. */
+  log?: string;
 }
 
 const S = {
@@ -453,6 +455,12 @@ function jobRow(j: Job): string {
       <div style="min-width:0"><div class="msg">${esc(j.msg)}</div><div class="url">${esc(j.url)}</div></div>
       <div>${j.status === "running" ? `<button data-cancel="${j.id}">Cancel</button>` : ""}</div>
       <div class="progress"><div style="width:${j.status === "running" ? j.percent : 100}%"></div></div>
+      ${
+        j.status === "failed" && j.log
+          ? `<details class="log"><summary>Details</summary><pre>${esc(j.log)}</pre>
+             <button data-copylog="${j.id}">Copy details</button></details>`
+          : ""
+      }
     </div>`;
 }
 
@@ -485,6 +493,9 @@ function onDownloadEvent(ev: DlEvent) {
     case "item":
       j.ok++;
       break;
+    case "log":
+      j.log = ev.text;
+      return;
     case "done":
       if (ev.cancelled) {
         j.status = "cancelled";
@@ -829,6 +840,11 @@ function wireEvents() {
     if (dl) return startDownload(dl === "playlist");
     const cancel = t.closest<HTMLElement>("[data-cancel]")?.dataset.cancel;
     if (cancel) return api.cancelDownload(Number(cancel));
+    const copyLog = t.closest<HTMLElement>("[data-copylog]")?.dataset.copylog;
+    if (copyLog) {
+      const j = S.jobs.get(Number(copyLog));
+      return j?.log && navigator.clipboard.writeText(`${j.url}\n${j.msg}\n\n${j.log}`).then(() => toast("Copied"));
+    }
 
     const act = t.closest<HTMLElement>("[data-act]")?.dataset.act;
     switch (act) {

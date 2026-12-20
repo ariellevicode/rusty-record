@@ -72,6 +72,7 @@ export type DlEvent =
   | { kind: "status"; job: number; msg: string }
   | { kind: "progress"; job: number; title: string; index: number; count: number; percent: number }
   | { kind: "item"; job: number; title: string }
+  | { kind: "log"; job: number; text: string }
   | {
       kind: "done";
       job: number;

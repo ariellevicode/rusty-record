@@ -100,7 +100,7 @@ impl AppState {
             match ev {
                 DlEvent::Status { .. } | DlEvent::Progress { .. } => j.last = Some(ev.clone()),
                 DlEvent::Item { .. } => j.ok += 1,
-                DlEvent::Done { .. } => {}
+                DlEvent::Done { .. } | DlEvent::Log { .. } => {}
             }
         }
     }

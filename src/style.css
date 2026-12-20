@@ -137,6 +137,10 @@ svg { width: 20px; height: 20px; fill: currentColor; }
 .progress div { height: 100%; background: var(--accent); transition: width 0.2s; }
 .job.done .progress div { background: #46a758; }
 .job.failed .progress div { background: var(--danger); }
+.job.failed .msg { white-space: normal; }
+.job .log { grid-column: 1 / -1; font-size: 12px; color: var(--fg3); }
+.job .log summary { cursor: pointer; }
+.job .log pre { margin: 6px 0; padding: 8px; max-height: 220px; overflow: auto; white-space: pre-wrap; word-break: break-word; user-select: text; background: var(--bg3); border-radius: 6px; font-family: ui-monospace, Consolas, monospace; }
 
 /* ---------- menus, modal, toast ---------- */
 .menu { position: fixed; z-index: 50; background: var(--bg2); border: 1px solid var(--line); border-radius: 10px; padding: 5px; min-width: 190px; box-shadow: 0 10px 30px #0008; max-height: 70vh; overflow-y: auto; }
