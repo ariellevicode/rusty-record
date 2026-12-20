@@ -512,7 +512,7 @@ function settingsView(): string {
       <div class="card"><h3>Background &amp; memory</h3>
         ${chk("minimizeToTray", "Minimize to tray", "Minimizing closes the window completely and keeps only the music playing — uses the least RAM.")}
         ${chk("closeToTray", "Keep playing when closed", "Closing the window keeps music going in the tray. Use the tray icon → Quit to exit.")}
-        ${chk("mediaKeys", "Media keys", "Use the keyboard's play/pause, next and previous keys.")}
+        ${chk("mediaKeys", "Media keys", "Use the keyboard's play/pause, next and previous keys, and show the song in the Windows media overlay.")}
         ${chk("miniOnTop", "Mini player stays on top", "Keep the mini player above other windows.")}
       </div>
 
