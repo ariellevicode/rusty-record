@@ -3521,6 +3521,7 @@ name = "rusty-record"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cpal",
  "rr-core",
  "serde",
  "serde_json",
