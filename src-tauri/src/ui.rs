@@ -1,4 +1,4 @@
-//! Windows, tray icon and media keys.
+//! Windows, tray icon and media keys (see `smtc` for the Windows media overlay).
 
 use crate::state::AppState;
 #[cfg(desktop)]
@@ -40,6 +40,8 @@ pub fn on_player_change(app: &AppHandle, st: &PlayerState) {
     }
     #[cfg(target_os = "android")]
     crate::mobile::on_player_change(st);
+    #[cfg(windows)]
+    crate::smtc::on_player_change(st);
     emit_ui(app, "player-state", st.clone());
 }
 
@@ -161,9 +163,17 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Media keys. On Windows the system media overlay (SMTC) handles them: it
+/// also shows the song in the volume flyout / lock screen, and Windows hands
+/// the keys to whichever app played last instead of us grabbing them for
+/// good. Global shortcuts are the fallback (other OSes, or if SMTC fails).
 #[cfg(desktop)]
 pub fn setup_media_keys(app: &AppHandle, enabled: bool) -> tauri::Result<()> {
     use tauri_plugin_global_shortcut::{Code, Modifiers, ShortcutState};
+    #[cfg(windows)]
+    if crate::smtc::start(app.state::<AppState>().player.clone(), enabled) {
+        return Ok(());
+    }
     app.plugin(
         tauri_plugin_global_shortcut::Builder::new()
             .with_handler(|app, sc, ev| {
@@ -191,6 +201,11 @@ pub fn setup_media_keys(app: &AppHandle, enabled: bool) -> tauri::Result<()> {
 #[cfg(desktop)]
 pub fn set_media_keys(app: &AppHandle, enabled: bool) {
     use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut};
+    #[cfg(windows)]
+    if crate::smtc::is_running() {
+        crate::smtc::set_enabled(enabled);
+        return;
+    }
     let gs = app.global_shortcut();
     let keys = [Code::MediaPlayPause, Code::MediaTrackNext, Code::MediaTrackPrevious, Code::MediaStop];
     for k in keys {
