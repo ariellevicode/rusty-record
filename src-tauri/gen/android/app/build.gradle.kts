@@ -90,38 +90,5 @@ dependencies {
 
 apply(from = file("tauri.build.gradle.kts"))
 
-// The audio output library (oboe, used by rodio/cpal) is C++ and links against
-// the NDK's shared C++ runtime, which Android doesn't ship. Package it with the
-// Rust library so the app doesn't crash on start with "libc++_shared.so not found".
-val cxxSharedDir = layout.buildDirectory.dir("cxx-shared/jniLibs")
-val copyCxxShared by tasks.registering {
-    val out = cxxSharedDir
-    val rustLibs = file("src/main/jniLibs")
-    outputs.dir(out)
-    outputs.upToDateWhen { false }
-    mustRunAfter(tasks.matching { it.name.startsWith("rustBuild") })
-    doLast {
-        val abis = mapOf(
-            "arm64-v8a" to "aarch64-linux-android",
-            "armeabi-v7a" to "arm-linux-androideabi",
-            "x86" to "i686-linux-android",
-            "x86_64" to "x86_64-linux-android",
-        )
-        // Tauri's CLI needs NDK_HOME to build, so it's always set here.
-        val ndk = (System.getenv("NDK_HOME") ?: System.getenv("ANDROID_NDK_HOME"))?.let(::File)
-            ?: throw GradleException("Set NDK_HOME to the Android NDK folder")
-        val prebuilt = File(ndk, "toolchains/llvm/prebuilt").listFiles()?.firstOrNull()
-            ?: throw GradleException("No NDK toolchain in $ndk")
-        for ((abi, triple) in abis) {
-            // Only for ABIs we actually built the Rust library for.
-            if (!File(rustLibs, abi).isDirectory) continue
-            val so = File(prebuilt, "sysroot/usr/lib/$triple/libc++_shared.so")
-            if (so.isFile) so.copyTo(out.get().dir(abi).file("libc++_shared.so").asFile, overwrite = true)
-        }
-    }
-}
-// A plain folder: AGP 9 refuses a Provider here.
-android.sourceSets.getByName("main").jniLibs.srcDir(cxxSharedDir.get().asFile)
-tasks.matching { it.name.startsWith("merge") && it.name.endsWith("JniLibFolders") }.configureEach {
-    dependsOn(copyCxxShared)
-}
+// libc++_shared.so (needed by the audio library, oboe) is put next to the Rust
+// library by Tauri's CLI, which sees it in the library's dependencies.
