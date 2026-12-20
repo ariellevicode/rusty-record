@@ -246,6 +246,9 @@ fn ytdlp_command(tools: &Tools) -> std::process::Command {
     let mut cmd = quiet_command(&tools.ytdlp);
     cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
     cmd.args(["--no-config", "--newline", "--no-colors", "--ignore-errors", "--no-mtime"]);
+    // Always UTF-8 output. Otherwise yt-dlp.exe writes song titles in the
+    // Windows code page (é, ’, Hebrew …), which isn't valid UTF-8.
+    cmd.args(["--encoding", "utf-8"]);
     if let Some(deno) = &tools.deno {
         cmd.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
     }
@@ -345,6 +348,20 @@ fn list_mix(url: &str, tools: &Tools, cancel: &CancelHandle, job: u64, on_event:
     })
 }
 
+/// Forward every line from `pipe`, whatever bytes are in it. Stopping at a
+/// line that isn't valid UTF-8 (what `BufRead::lines` does) closed our end of
+/// the pipe, and yt-dlp's next write then failed: on Windows that's
+/// "Unable to download video: [Errno 22] Invalid argument", and a Mix sat on
+/// "Looking up the link" while every song failed the same way.
+fn read_lines(pipe: impl std::io::Read + Send + 'static, tx: std::sync::mpsc::Sender<String>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for raw in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&raw);
+            let _ = tx.send(line.trim_end_matches('\r').to_string());
+        }
+    })
+}
+
 /// " (Last thing yt-dlp said: …)", so a stuck download says where it stuck.
 fn last_said(line: &str) -> String {
     let line = line.trim();
@@ -403,19 +420,7 @@ impl Lines {
         // yt-dlp may write progress to stdout or stderr depending on version
         // and flags, so read both and merge them into one stream of lines.
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let tx2 = tx.clone();
-        let readers = vec![
-            std::thread::spawn(move || {
-                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                    let _ = tx.send(line);
-                }
-            }),
-            std::thread::spawn(move || {
-                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                    let _ = tx2.send(line);
-                }
-            }),
-        ];
+        let readers = vec![read_lines(stdout, tx.clone()), read_lines(stderr, tx)];
         Ok(Lines { rx, readers, watcher })
     }
 
@@ -666,6 +671,30 @@ esac
         assert_eq!(items, 1);
         assert!(f.args("list.txt").is_empty());
         assert_eq!(f.args("dl.txt").last().unwrap(), "https://www.youtube.com/watch?v=_e2zsZGYQ_g");
+    }
+
+    /// A song title in the Windows code page (not UTF-8) used to stop us
+    /// reading yt-dlp's output, so its next write failed with Errno 22.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn odd_bytes_in_output_dont_break_the_download() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fake("bytes", "");
+        std::fs::write(
+            &f.tools.ytdlp,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '{}/dl.txt'\nprintf 'RRPROG|NA|NA|10|100|NA|song\\222s \\226 x\\r\\n'\nsleep 0.3\nprintf 'RRDONE {{\"id\":\"dQw4w9WgXcQ\",\"title\":\"A\",\"filepath\":\"/x/a.m4a\"}}\\n' || exit 22\n",
+                f.dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&f.tools.ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (items, done, _) = f.run("https://youtu.be/dQw4w9WgXcQ", false, Limits::default());
+        let DlEvent::Done { error, .. } = done else { unreachable!() };
+        assert_eq!((items, error), (1, None));
+        let args = f.args("dl.txt");
+        let i = args.iter().position(|a| a == "--encoding").expect("--encoding");
+        assert_eq!(args[i + 1], "utf-8");
     }
 
     /// A download where yt-dlp hangs without a word is stopped.
