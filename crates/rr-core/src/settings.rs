@@ -72,6 +72,28 @@ impl Settings {
         Ok(())
     }
 
+    /// Settings sent from the Settings page, with the fields the player bar
+    /// owns (volume, shuffle, repeat) kept from `current`. The page holds a
+    /// copy loaded at startup, so without this, changing any setting would
+    /// undo a repeat or volume change made since.
+    pub fn keeping_player_fields(mut self, current: &Settings) -> Settings {
+        self.volume = current.volume;
+        self.shuffle = current.shuffle;
+        self.repeat = current.repeat.clone();
+        self
+    }
+
+    /// Take the repeat mode from the player, wherever it was changed (the
+    /// app, the Windows media overlay, an Android notification or headset).
+    /// Returns `true` when it changed and the settings need saving.
+    pub fn sync_repeat(&mut self, repeat: crate::Repeat) -> bool {
+        if self.repeat == repeat.as_str() {
+            return false;
+        }
+        self.repeat = repeat.as_str().into();
+        true
+    }
+
     pub fn download_dir_or(&self, default: &Path) -> PathBuf {
         if self.download_dir.trim().is_empty() {
             default.to_path_buf()
@@ -104,6 +126,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn saving_the_settings_page_keeps_the_loop_setting() {
+        let page_copy = Settings::default(); // loaded at startup: repeat off
+        let mut current = Settings::default();
+        current.repeat = "one".into();
+        current.volume = 0.3;
+        current.shuffle = true;
+        let mut edited = page_copy.clone();
+        edited.theme = "light".into();
+        let saved = edited.keeping_player_fields(&current);
+        assert_eq!(saved.theme, "light");
+        assert_eq!(saved.repeat, "one");
+        assert_eq!(saved.volume, 0.3);
+        assert!(saved.shuffle);
+    }
+
+    #[test]
+    fn repeat_from_the_player_is_saved_and_reloaded() {
+        let dir = scratch("repeat");
+        let path = dir.join("settings.json");
+        let mut s = Settings::default();
+        assert!(!s.sync_repeat(crate::Repeat::Off), "already off");
+        assert!(s.sync_repeat(crate::Repeat::One));
+        assert!(!s.sync_repeat(crate::Repeat::One), "no second save");
+        s.save(&path).unwrap();
+        let back = Settings::load(&path);
+        assert_eq!(crate::Repeat::parse(&back.repeat), crate::Repeat::One);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

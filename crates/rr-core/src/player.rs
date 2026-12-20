@@ -48,6 +48,31 @@ impl Repeat {
             Repeat::One => "one",
         }
     }
+    /// The number the UI, the Windows overlay and Android use: 0 off,
+    /// 1 repeat all, 2 repeat one (loop the current song).
+    pub fn from_index(i: i64) -> Repeat {
+        match i {
+            1 => Repeat::All,
+            2 => Repeat::One,
+            _ => Repeat::Off,
+        }
+    }
+    pub fn index(&self) -> i64 {
+        match self {
+            Repeat::Off => 0,
+            Repeat::All => 1,
+            Repeat::One => 2,
+        }
+    }
+    /// What one press of the repeat button switches to, like most music
+    /// players: off → repeat all → repeat one → off.
+    pub fn cycle(&self) -> Repeat {
+        match self {
+            Repeat::Off => Repeat::All,
+            Repeat::All => Repeat::One,
+            Repeat::One => Repeat::Off,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -207,6 +232,13 @@ fn auto_next(len: usize, cursor: usize, repeat: Repeat, shuffle: bool) -> Option
         (Repeat::All, false) => Some(AutoNext::At(0)),
         _ => None,
     }
+}
+
+/// Whether the song after this one fades in over its end. Never when looping
+/// the same song (repeat one): that restarts seamlessly instead. A crossfade
+/// also needs both lengths to time it.
+fn use_crossfade(crossfade: f64, next: AutoNext, current_len: f64, next_len: f64) -> bool {
+    crossfade > 0.0 && next != AutoNext::Same && current_len > 0.0 && next_len > 0.0
 }
 
 /// A fresh shuffled play order of `n` tracks. When `avoid_first` is given and
@@ -509,8 +541,7 @@ impl Engine {
             }
         };
         let ctl = TrackCtl::new();
-        // Repeat-one loops seamlessly; crossfade needs both lengths to time it.
-        let crossfade = self.crossfade > 0.0 && next != AutoNext::Same && self.duration > 0.0 && duration > 0.0;
+        let crossfade = use_crossfade(self.crossfade, next, self.duration, duration);
         let held = if crossfade {
             Some(source)
         } else {
@@ -862,6 +893,86 @@ mod tests {
         assert_eq!(auto_next(3, 2, Repeat::All, true), Some(Reshuffle));
         assert_eq!(auto_next(3, 1, Repeat::One, true), Some(Same));
         assert_eq!(auto_next(1, 0, Repeat::One, false), Some(Same));
+    }
+
+    #[test]
+    fn repeat_button_cycles_off_all_one() {
+        assert_eq!(Repeat::Off.cycle(), Repeat::All);
+        assert_eq!(Repeat::All.cycle(), Repeat::One);
+        assert_eq!(Repeat::One.cycle(), Repeat::Off);
+        for r in [Repeat::Off, Repeat::All, Repeat::One] {
+            assert_eq!(Repeat::from_index(r.index()), r);
+            assert_eq!(Repeat::parse(r.as_str()), r);
+        }
+        assert_eq!(Repeat::from_index(7), Repeat::Off);
+        assert_eq!(Repeat::parse("nonsense"), Repeat::Off);
+    }
+
+    #[test]
+    fn repeat_one_never_crossfades_into_itself() {
+        assert!(!use_crossfade(5.0, AutoNext::Same, 200.0, 200.0));
+        assert!(use_crossfade(5.0, AutoNext::At(1), 200.0, 180.0));
+        assert!(use_crossfade(5.0, AutoNext::Reshuffle, 200.0, 180.0));
+        assert!(!use_crossfade(0.0, AutoNext::At(1), 200.0, 180.0));
+        assert!(!use_crossfade(5.0, AutoNext::At(1), 0.0, 180.0), "unknown length");
+    }
+
+    #[test]
+    fn repeat_one_loops_the_same_song_gaplessly() {
+        let mut e = engine(3, 1);
+        e.handle(Cmd::Repeat(Repeat::One));
+        // Near the end, the same song is queued again on the same sink.
+        let ctl = queue_gapless(&mut e, 1, None);
+        e.revalidate_upcoming();
+        assert!(e.upcoming.is_some(), "the queued copy of the same song is kept");
+        start_playing(&ctl);
+        assert!(e.sync());
+        assert_eq!(e.cursor, 1);
+        assert_eq!(e.current().unwrap().id, 2, "still song 2");
+        assert!(Arc::ptr_eq(e.ctl.as_ref().unwrap(), &ctl), "now playing the new copy");
+    }
+
+    #[test]
+    fn repeat_one_restarts_the_song_when_it_ends_without_a_queued_copy() {
+        let mut e = engine(3, 1);
+        e.handle(Cmd::Repeat(Repeat::One));
+        e.advance(false);
+        assert_eq!(e.cursor, 1, "the song ended on its own: same song again");
+    }
+
+    #[test]
+    fn next_still_skips_while_looping_one_song() {
+        let mut e = engine(3, 1);
+        e.handle(Cmd::Repeat(Repeat::One));
+        let ctl = queue_gapless(&mut e, 1, None);
+        e.handle(Cmd::Next);
+        assert_eq!(e.cursor, 2, "Next goes to the next song");
+        assert!(e.upcoming.is_none());
+        assert!(!ctl.started());
+        assert_eq!(e.repeat, Repeat::One, "and the loop stays on for that song");
+        // At the end of the queue, Next wraps around to the first song.
+        e.handle(Cmd::Next);
+        assert_eq!(e.cursor, 0);
+        e.handle(Cmd::Prev);
+        assert_eq!(e.cursor, 0, "Prev at the start restarts the song");
+    }
+
+    #[test]
+    fn turning_repeat_one_off_drops_the_queued_copy() {
+        let mut e = engine(3, 0);
+        e.handle(Cmd::Repeat(Repeat::One));
+        queue_gapless(&mut e, 0, None);
+        e.handle(Cmd::Repeat(Repeat::Off));
+        assert!(e.upcoming.is_none(), "song 2 comes next instead of song 1 again");
+    }
+
+    #[test]
+    fn repeat_state_is_reported_to_the_ui() {
+        let mut e = engine(2, 0);
+        e.handle(Cmd::Repeat(Repeat::One));
+        let st = e.snapshot();
+        assert_eq!(st.repeat, Repeat::One);
+        assert_eq!(serde_json::to_value(&st).unwrap()["repeat"], "one");
     }
 
     #[test]

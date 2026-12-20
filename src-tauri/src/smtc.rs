@@ -9,10 +9,15 @@
 //! plays nicely with other media apps instead of grabbing the keys for good.
 //!
 //! Cost: one idle thread blocked in `GetMessageW` and one hidden window.
-//! Updates are sent only when the song or play/pause state actually changes.
+//! Updates are sent only when the song, play/pause state or repeat mode
+//! actually changes.
+//!
+//! The repeat mode (off / repeat all / repeat one) is shown as the overlay's
+//! auto-repeat mode, and Windows or other media apps that offer a repeat
+//! button can change it from there.
 
 use rr_core::player::Cmd;
-use rr_core::{Player, PlayerState};
+use rr_core::{Player, PlayerState, Repeat};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -21,8 +26,8 @@ use std::sync::OnceLock;
 use windows::core::{h, HSTRING, PCWSTR};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::{
-    MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls, SystemMediaTransportControlsButton,
-    SystemMediaTransportControlsButtonPressedEventArgs,
+    AutoRepeatModeChangeRequestedEventArgs, MediaPlaybackAutoRepeatMode, MediaPlaybackStatus, MediaPlaybackType,
+    SystemMediaTransportControls, SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
 };
 use windows::Storage::StorageFile;
 use windows::Storage::Streams::RandomAccessStreamReference;
@@ -41,6 +46,7 @@ enum Msg {
     /// `None` = nothing loaded.
     Track(Option<Track>),
     Playing(bool),
+    Repeat(Repeat),
     Enabled(bool),
 }
 
@@ -61,6 +67,25 @@ static SMTC: OnceLock<Handle> = OnceLock::new();
 static LAST_TRACK: AtomicU64 = AtomicU64::new(0);
 /// 0 = unknown, 1 = paused, 2 = playing.
 static LAST_PLAYING: AtomicU64 = AtomicU64::new(0);
+/// 0 = unknown, else `Repeat::index() + 1`.
+static LAST_REPEAT: AtomicU64 = AtomicU64::new(0);
+
+/// Our repeat modes as Windows names them: repeat one = "Track".
+fn repeat_mode(r: Repeat) -> MediaPlaybackAutoRepeatMode {
+    match r {
+        Repeat::Off => MediaPlaybackAutoRepeatMode::None,
+        Repeat::All => MediaPlaybackAutoRepeatMode::List,
+        Repeat::One => MediaPlaybackAutoRepeatMode::Track,
+    }
+}
+
+fn repeat_from_mode(m: MediaPlaybackAutoRepeatMode) -> Repeat {
+    match m {
+        MediaPlaybackAutoRepeatMode::List => Repeat::All,
+        MediaPlaybackAutoRepeatMode::Track => Repeat::One,
+        _ => Repeat::Off,
+    }
+}
 
 /// Start the media controls. Returns `false` if Windows refused (very old
 /// Windows, or an N edition without media features), so the caller can fall
@@ -136,6 +161,10 @@ pub fn on_player_change(st: &PlayerState) {
         // A new track resets the status on our side; re-send it below.
         LAST_PLAYING.store(0, Ordering::Relaxed);
     }
+    let repeat = st.repeat.index() as u64 + 1;
+    if LAST_REPEAT.swap(repeat, Ordering::Relaxed) != repeat {
+        send(Msg::Repeat(st.repeat));
+    }
     if st.current.is_none() {
         return; // The overlay was closed above; no status to show.
     }
@@ -200,6 +229,7 @@ fn init(player: &Player, enabled: bool) -> windows::core::Result<(HWND, SystemMe
         smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed)?;
         smtc.SetIsEnabled(enabled)?;
 
+        let repeat_player = player.clone();
         let player = player.clone();
         smtc.ButtonPressed(&TypedEventHandler::<
             SystemMediaTransportControls,
@@ -215,6 +245,17 @@ fn init(player: &Player, enabled: bool) -> windows::core::Result<(HWND, SystemMe
                 _ => return Ok(()),
             };
             player.send(cmd);
+            Ok(())
+        }))?;
+
+        // A repeat button outside the app (Windows or a media-control app).
+        // The player's next state snapshot sets the overlay's mode back.
+        smtc.AutoRepeatModeChangeRequested(&TypedEventHandler::<
+            SystemMediaTransportControls,
+            AutoRepeatModeChangeRequestedEventArgs,
+        >::new(move |_, args| {
+            let mode = args.ok()?.RequestedAutoRepeatMode()?;
+            repeat_player.send(Cmd::Repeat(repeat_from_mode(mode)));
             Ok(())
         }))?;
 
@@ -247,6 +288,7 @@ fn run(hwnd: HWND, smtc: &SystemMediaTransportControls, rx: Receiver<Msg>) {
 fn apply(smtc: &SystemMediaTransportControls, m: Msg) -> windows::core::Result<()> {
     match m {
         Msg::Enabled(on) => smtc.SetIsEnabled(on)?,
+        Msg::Repeat(r) => smtc.SetAutoRepeatMode(repeat_mode(r))?,
         Msg::Playing(playing) => smtc.SetPlaybackStatus(if playing {
             MediaPlaybackStatus::Playing
         } else {
@@ -351,12 +393,28 @@ mod tests {
         apply(&smtc, Msg::Track(None))?;
         assert_eq!(smtc.PlaybackStatus()?, MediaPlaybackStatus::Closed);
 
+        // Looping the current song shows as Windows' "repeat track" mode.
+        apply(&smtc, Msg::Repeat(Repeat::One))?;
+        assert_eq!(smtc.AutoRepeatMode()?, MediaPlaybackAutoRepeatMode::Track);
+        apply(&smtc, Msg::Repeat(Repeat::All))?;
+        assert_eq!(smtc.AutoRepeatMode()?, MediaPlaybackAutoRepeatMode::List);
+        apply(&smtc, Msg::Repeat(Repeat::Off))?;
+        assert_eq!(smtc.AutoRepeatMode()?, MediaPlaybackAutoRepeatMode::None);
+
         // The "Media keys" setting turns the overlay off and on.
         apply(&smtc, Msg::Enabled(false))?;
         assert!(!smtc.IsEnabled()?);
         apply(&smtc, Msg::Enabled(true))?;
         assert!(smtc.IsEnabled()?);
         Ok(())
+    }
+
+    #[test]
+    fn repeat_modes_round_trip_through_windows_names() {
+        for r in [Repeat::Off, Repeat::All, Repeat::One] {
+            assert_eq!(repeat_from_mode(repeat_mode(r)), r);
+        }
+        assert_eq!(repeat_mode(Repeat::One), MediaPlaybackAutoRepeatMode::Track);
     }
 
     #[test]
@@ -370,6 +428,8 @@ mod tests {
         on_player_change(&st);
         on_player_change(&st);
         st.playing = false;
+        on_player_change(&st);
+        st.repeat = Repeat::One;
         on_player_change(&st);
         st.current = None;
         on_player_change(&st);

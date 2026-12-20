@@ -40,6 +40,8 @@ data class NowPlaying(
     val cover: String?,
     val positionMs: Long,
     val durationMs: Long,
+    /** 0 off, 1 repeat all, 2 repeat one (loop the current song). */
+    val repeat: Int = 0,
 )
 
 /**
@@ -54,6 +56,8 @@ class PlaybackService : Service() {
         private const val TAG = "RustyRecord"
         private const val CHANNEL = "playback"
         private const val NOTIFICATION_ID = 1
+        /** The repeat button on the notification and in Android's media controls. */
+        private const val ACTION_REPEAT = "com.rustyrecord.app.REPEAT"
 
         private val main = Handler(Looper.getMainLooper())
 
@@ -114,6 +118,18 @@ class PlaybackService : Service() {
                 override fun onSkipToNext() = RrNative.send(RrNative.NEXT)
                 override fun onSkipToPrevious() = RrNative.send(RrNative.PREV)
                 override fun onSeekTo(pos: Long) = RrNative.send(RrNative.SEEK, pos / 1000.0)
+                // Bluetooth devices, Android Auto and watches set a repeat mode directly.
+                override fun onSetRepeatMode(mode: Int) = RrNative.send(
+                    RrNative.REPEAT,
+                    when (mode) {
+                        PlaybackStateCompat.REPEAT_MODE_ONE -> 2.0
+                        PlaybackStateCompat.REPEAT_MODE_ALL, PlaybackStateCompat.REPEAT_MODE_GROUP -> 1.0
+                        else -> 0.0
+                    },
+                )
+                override fun onCustomAction(action: String?, extras: android.os.Bundle?) {
+                    if (action == ACTION_REPEAT) RrNative.send(RrNative.REPEAT, -1.0)
+                }
             })
             setSessionActivity(openAppIntent())
             isActive = true
@@ -122,7 +138,8 @@ class PlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Headset / notification buttons arrive here as MEDIA_BUTTON intents.
-        MediaButtonReceiver.handleIntent(session, intent)
+        if (intent?.action == ACTION_REPEAT) RrNative.send(RrNative.REPEAT, -1.0)
+        else MediaButtonReceiver.handleIntent(session, intent)
         val np = latest ?: shown
         if (np != null) apply(np) else goForeground(buildNotification(NowPlaying(true, false, "Rusty Record", "", null, 0, 0)))
         return START_NOT_STICKY
@@ -165,13 +182,24 @@ class PlaybackService : Service() {
                 .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, coverBitmap)
                 .build()
         )
+        session.setRepeatMode(
+            when (np.repeat) {
+                2 -> PlaybackStateCompat.REPEAT_MODE_ONE
+                1 -> PlaybackStateCompat.REPEAT_MODE_ALL
+                else -> PlaybackStateCompat.REPEAT_MODE_NONE
+            }
+        )
         session.setPlaybackState(
             PlaybackStateCompat.Builder()
                 .setActions(
                     PlaybackStateCompat.ACTION_PLAY or PlaybackStateCompat.ACTION_PAUSE or
                         PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
                         PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or PlaybackStateCompat.ACTION_SEEK_TO or
-                        PlaybackStateCompat.ACTION_STOP
+                        PlaybackStateCompat.ACTION_STOP or PlaybackStateCompat.ACTION_SET_REPEAT_MODE
+                )
+                // Android 13+ draws this next to the media player's other buttons.
+                .addCustomAction(
+                    PlaybackStateCompat.CustomAction.Builder(ACTION_REPEAT, repeatLabel(np.repeat), repeatIcon(np.repeat)).build()
                 )
                 .setState(
                     if (np.playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
@@ -241,12 +269,31 @@ class PlaybackService : Service() {
                 else action(android.R.drawable.ic_media_play, "Play", PlaybackStateCompat.ACTION_PLAY)
             )
             .addAction(action(android.R.drawable.ic_media_next, "Next", PlaybackStateCompat.ACTION_SKIP_TO_NEXT))
+            .addAction(NotificationCompat.Action(repeatIcon(np.repeat), repeatLabel(np.repeat), repeatIntent()))
             .setStyle(
                 androidx.media.app.NotificationCompat.MediaStyle()
                     .setMediaSession(session.sessionToken)
                     .setShowActionsInCompactView(0, 1, 2)
             )
             .build()
+    }
+
+    private fun repeatIcon(repeat: Int) = when (repeat) {
+        2 -> R.drawable.ic_rr_repeat_one
+        1 -> R.drawable.ic_rr_repeat
+        else -> R.drawable.ic_rr_repeat_off
+    }
+
+    /** Says what the button shows now; pressing it moves to the next mode. */
+    private fun repeatLabel(repeat: Int) = when (repeat) {
+        2 -> "Repeating this song"
+        1 -> "Repeating all"
+        else -> "Repeat is off"
+    }
+
+    private fun repeatIntent(): PendingIntent {
+        val i = Intent(this, PlaybackService::class.java).setAction(ACTION_REPEAT)
+        return PendingIntent.getService(this, 1, i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
     private fun openAppIntent(): PendingIntent {
