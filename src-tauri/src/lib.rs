@@ -6,6 +6,8 @@
 //! music plays in the background only the Rust process + tray icon remain.
 
 mod commands;
+#[cfg(target_os = "android")]
+mod mobile;
 #[cfg(windows)]
 mod smtc;
 mod state;
@@ -18,6 +20,7 @@ use state::{AppState, Paths};
 use std::sync::atomic::Ordering;
 use tauri::{Manager, RunEvent};
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut builder = tauri::Builder::default();
 
@@ -26,6 +29,11 @@ pub fn run() {
         // Must be the first plugin: a second launch just re-opens the window.
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| ui::open_main(app)));
         builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        builder = builder.plugin(mobile::init());
     }
 
     builder
@@ -60,6 +68,9 @@ pub fn run() {
                 move |st| ui::on_player_change(&ui_handle, st),
             );
             player.send(rr_core::player::Cmd::Crossfade(settings.crossfade_secs as f32));
+
+            #[cfg(target_os = "android")]
+            mobile::set_player(player.clone());
 
             app.manage(AppState::new(db, player, settings.clone(), paths));
 
@@ -103,6 +114,7 @@ pub fn run() {
             commands::open_folder,
             commands::toggle_mini,
             commands::open_main_window,
+            commands::take_shared_link,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Rusty Record")
