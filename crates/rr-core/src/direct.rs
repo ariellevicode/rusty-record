@@ -5,7 +5,7 @@
 //! and the library metadata. It reports the same [`DlEvent`]s as the yt-dlp
 //! path, so the UI doesn't care which one ran.
 
-use crate::downloader::{friendly_error, CancelHandle, DlEvent, Request};
+use crate::downloader::{blocked_message, friendly_error, is_bot_check, wait_between_songs, CancelHandle, DlEvent, Request, BOT_REFUSALS_TO_STOP, SONG_PAUSE};
 use crate::models::DownloadedMeta;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
@@ -71,6 +71,18 @@ pub fn run(
     on_event: &dyn Fn(DlEvent),
     on_item: &mut dyn FnMut(DownloadedMeta),
 ) {
+    run_with(req, resolver, cancel, on_event, on_item, SONG_PAUSE)
+}
+
+/// [`run`] with the pause between songs of a list given, so tests can skip it.
+pub fn run_with(
+    req: Request,
+    resolver: &dyn Resolver,
+    cancel: &CancelHandle,
+    on_event: &dyn Fn(DlEvent),
+    on_item: &mut dyn FnMut(DownloadedMeta),
+    pause: (Duration, Duration),
+) {
     let job = req.job;
     let done = |ok, failed, error: Option<String>, playlist_title: Option<String>| {
         on_event(DlEvent::Done { job, ok, failed, cancelled: cancel.is_cancelled(), error, playlist_title })
@@ -109,12 +121,35 @@ pub fn run(
     let count = listing.entries.len() as u32;
     let (mut ok, mut failed) = (0u32, 0u32);
     let mut last_error: Option<String> = None;
+    // Same pacing as the yt-dlp path: a pause between songs, and stop once
+    // YouTube's "not a bot" check refuses two in a row.
+    let mut refused_in_a_row = 0u32;
+    let mut blocked = false;
+    let mut asked_youtube = false;
 
     for (i, entry) in listing.entries.iter().enumerate() {
         if cancel.is_cancelled() {
             break;
         }
         let index = i as u32 + 1;
+        // Already in the library: use it and don't ask YouTube again.
+        let video = crate::links::parse(&entry.url).and_then(|l| l.video);
+        if let Some(meta) = video.as_deref().zip(req.have).and_then(|(id, have)| have(id)) {
+            let title = meta.title.clone();
+            on_item(meta);
+            ok += 1;
+            on_event(DlEvent::Item { job, title });
+            continue;
+        }
+        if asked_youtube && count > 1 {
+            let waited = wait_between_songs(pause, cancel, &|left| {
+                on_event(DlEvent::Status { job, msg: format!("Song {index} of {count} starts in {left} s (a short pause between songs keeps YouTube from blocking the download)") })
+            });
+            if !waited {
+                break;
+            }
+        }
+        asked_youtube = true;
         on_event(DlEvent::Progress { job, title: entry.title.clone(), index, count, percent: 0.0 });
         let res = resolver.stream(&entry.url).and_then(|s| {
             let mut last_emit = Instant::now();
@@ -140,16 +175,35 @@ pub fn run(
                     playlist_title: listing.title.clone(),
                 });
                 ok += 1;
+                refused_in_a_row = 0;
                 on_event(DlEvent::Item { job, title });
             }
             Err(_) if cancel.is_cancelled() => break,
             Err(e) => {
                 failed += 1;
-                last_error = Some(friendly_error(&format!("{e:#}")));
+                let e = format!("{e:#}");
+                last_error = Some(friendly_error(&e));
+                if is_bot_check(&e) {
+                    refused_in_a_row += 1;
+                    if count > 1 && refused_in_a_row >= BOT_REFUSALS_TO_STOP {
+                        blocked = true;
+                        break;
+                    }
+                } else {
+                    refused_in_a_row = 0;
+                }
             }
         }
     }
-    let error = if ok == 0 && !cancel.is_cancelled() { last_error } else { None };
+    let error = if cancel.is_cancelled() {
+        None
+    } else if blocked {
+        Some(blocked_message(ok, Some(count)))
+    } else if ok == 0 {
+        last_error
+    } else {
+        None
+    };
     done(ok, failed, error, listing.title)
 }
 
@@ -371,12 +425,13 @@ mod tests {
 
         let events = Mutex::new(Vec::new());
         let mut items = Vec::new();
-        run(
-            Request { job: 7, url: "https://youtube.com/playlist?list=PLx", playlist: true, out_dir: &dir },
+        run_with(
+            Request { job: 7, url: "https://youtube.com/playlist?list=PLx", playlist: true, out_dir: &dir, have: None },
             &Fake(base.clone()),
             &CancelHandle::default(),
             &|e| events.lock().unwrap().push(e),
             &mut |m| items.push(m),
+            (Duration::ZERO, Duration::ZERO),
         );
         let _ = ureq::get(&format!("{base}/quit")).call();
         assert_eq!(server.join().unwrap(), 3);
@@ -416,12 +471,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rr-direct-mix-{}", std::process::id()));
         let lister = Lister::default();
         let events = Mutex::new(Vec::new());
-        run(
-            Request { job: 1, url, playlist, out_dir: &dir },
+        run_with(
+            Request { job: 1, url, playlist, out_dir: &dir, have: None },
             &lister,
             &CancelHandle::default(),
             &|e| events.lock().unwrap().push(e),
             &mut |_| {},
+            (Duration::ZERO, Duration::ZERO),
         );
         let _ = fs::remove_dir_all(&dir);
         (lister, events.into_inner().unwrap())
@@ -446,6 +502,58 @@ mod tests {
         let (lister, _) = run_lister(SHARE_LINK, false);
         let asked = lister.0.into_inner().unwrap();
         assert_eq!(asked, vec![("https://www.youtube.com/watch?v=_e2zsZGYQ_g".into(), false, None)]);
+    }
+
+    /// YouTube's "not a bot" refusal, as Android reports it.
+    struct Refuses(Mutex<u32>);
+    impl Resolver for Refuses {
+        fn list(&self, _url: &str, _playlist: bool, _limit: Option<u32>) -> Result<Listing> {
+            let entries = (0..50).map(|i| Entry { url: format!("https://www.youtube.com/watch?v=song{i:07}"), title: String::new() }).collect();
+            Ok(Listing { title: None, entries })
+        }
+        fn stream(&self, _url: &str) -> Result<Stream> {
+            *self.0.lock().unwrap() += 1;
+            bail!("SignInConfirmNotBotException: Sign in to confirm that you're not a bot")
+        }
+    }
+
+    #[test]
+    fn bot_check_stops_the_mix_early() {
+        let dir = std::env::temp_dir().join(format!("rr-direct-bot-{}", std::process::id()));
+        let refuses = Refuses(Mutex::new(0));
+        let events = Mutex::new(Vec::new());
+        // The first song is in the library already and isn't asked for.
+        let have = |id: &str| {
+            (id == "song0000000").then(|| DownloadedMeta {
+                id: id.into(),
+                title: "Saved".into(),
+                artist: String::new(),
+                duration: 0.0,
+                filepath: "/x.m4a".into(),
+                thumb: None,
+                playlist_title: None,
+            })
+        };
+        let mut items = 0;
+        run_with(
+            Request { job: 1, url: SHARE_LINK, playlist: true, out_dir: &dir, have: Some(&have) },
+            &refuses,
+            &CancelHandle::default(),
+            &|e| events.lock().unwrap().push(e),
+            &mut |_| items += 1,
+            (Duration::ZERO, Duration::ZERO),
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(*refuses.0.lock().unwrap(), 2, "stopped after two refusals");
+        assert_eq!(items, 1);
+        match events.into_inner().unwrap().last().unwrap() {
+            DlEvent::Done { ok, error, .. } => {
+                assert_eq!(*ok, 1);
+                let e = error.as_deref().unwrap();
+                assert!(e.contains("not a bot") && e.contains("1 of 50 songs are saved"), "{e}");
+            }
+            e => panic!("unexpected {e:?}"),
+        }
     }
 
     #[test]

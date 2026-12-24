@@ -308,7 +308,10 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
                 }
                 ui::emit_ui(&app, "library-changed", ());
             };
-            let req = Request { job, url: &url, playlist, out_dir: &out_dir };
+            // Songs already in the library (from an earlier try of the same
+            // Mix, say) are used as they are, not fetched from YouTube again.
+            let have = |yt_id: &str| st.db.lock().unwrap().downloaded(yt_id).ok().flatten();
+            let req = Request { job, url: &url, playlist, out_dir: &out_dir, have: Some(&have) };
             #[cfg(not(target_os = "android"))]
             {
                 downloader::run(req, &tools, &cancel, &on_event, &mut on_item);
