@@ -306,6 +306,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The app answers `Request::have` from a lock it borrows, the way
+    /// commands.rs does.
+    #[test]
+    fn have_can_borrow_the_library() {
+        let db = std::sync::Mutex::new(Db::open_in_memory().unwrap());
+        let have = |id: &str| db.lock().unwrap().downloaded(id).ok().flatten();
+        let dir = std::path::PathBuf::new();
+        let req = crate::downloader::Request { job: 1, url: "x", playlist: false, out_dir: &dir, have: Some(&have) };
+        assert!(req.have.unwrap()("nothing").is_none());
+    }
+
     #[test]
     fn songs_and_playlists() {
         let mut db = Db::open_in_memory().unwrap();

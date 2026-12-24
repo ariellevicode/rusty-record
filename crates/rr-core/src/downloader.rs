@@ -48,7 +48,7 @@ impl CancelHandle {
 }
 
 /// Looks up a song in the library by YouTube id.
-pub type Have = dyn Fn(&str) -> Option<DownloadedMeta>;
+pub type Have<'a> = dyn Fn(&str) -> Option<DownloadedMeta> + 'a;
 
 pub struct Request<'a> {
     pub job: u64,
@@ -58,7 +58,7 @@ pub struct Request<'a> {
     pub out_dir: &'a Path,
     /// A song already in the library, by YouTube id, if its file is still
     /// there. Songs of a Mix found here aren't asked from YouTube again.
-    pub have: Option<&'a Have>,
+    pub have: Option<&'a Have<'a>>,
 }
 
 /// Is this link a playlist or Mix (or a video inside one)?
