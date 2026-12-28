@@ -58,7 +58,7 @@ jobs:
 
       - name: Test Kotlin (JVM unit tests)
         working-directory: src-tauri/gen/android
-        run: ./gradlew :app:testReleaseUnitTest --console=plain
+        run: ./gradlew :app:testArm64ReleaseUnitTest --console=plain
 
       - name: Sign APK
         env:
