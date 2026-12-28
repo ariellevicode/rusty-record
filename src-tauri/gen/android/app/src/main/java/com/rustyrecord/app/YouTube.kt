@@ -2,6 +2,7 @@ package com.rustyrecord.app
 
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.MediaFormat
@@ -18,6 +19,7 @@ import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.DeliveryMethod
 import org.schabi.newpipe.extractor.stream.StreamInfo
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -29,8 +31,38 @@ object YouTube {
     private const val BROWSER_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
+    /** Longest one call to YouTube may take, retries and slow replies included. */
+    private const val CALL_LIMIT_S = 30L
+
     private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder().readTimeout(30, TimeUnit.SECONDS).connectTimeout(20, TimeUnit.SECONDS).build()
+        OkHttpClient.Builder()
+            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(20, TimeUnit.SECONDS)
+            // The two above are per step; this caps the whole call, so a
+            // reply that trickles in can't hold a lookup forever.
+            .callTimeout(CALL_LIMIT_S, TimeUnit.SECONDS)
+            .build()
+    }
+
+    // Cancelling a lookup from the app: the download job a thread is listing
+    // for, and that job's calls still running, so Cancel can stop them.
+    internal val currentJob = ThreadLocal<Long?>()
+    private val cancelledJobs: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+    private val runningCalls = ConcurrentHashMap<Long, MutableSet<Call>>()
+
+    /** Stop the lookup of [job], if one is running (or about to start). */
+    fun cancel(job: Long) {
+        cancelledJobs.add(job)
+        runningCalls[job]?.forEach { it.cancel() }
+    }
+
+    internal fun track(job: Long, call: Call) {
+        runningCalls.computeIfAbsent(job) { ConcurrentHashMap.newKeySet() }.add(call)
+        if (job in cancelledJobs) call.cancel()
+    }
+
+    internal fun untrack(job: Long, call: Call) {
+        runningCalls[job]?.remove(call)
     }
 
     @Volatile
@@ -49,12 +81,16 @@ object YouTube {
     /** How long to keep paging through a Mix before going with what we have. */
     private const val MIX_LOOKUP_MS = 60_000L
 
+    /** Songs taken from a Mix that Rust didn't recognise (as MIX_BATCH there). */
+    private const val MIX_BATCH = 50
+
     /**
      * One video, or every video in a playlist. With [limit] (Mixes, which
      * never end and repeat songs) it stops at that many different songs, or
-     * after a minute with whatever it found.
+     * after a minute with whatever it found. [job] is the download it's for,
+     * so the app's Cancel can stop it ([cancel]).
      */
-    fun list(url: String, playlist: Boolean, limit: Int? = null): JSObject {
+    fun list(url: String, playlist: Boolean, limit: Int? = null, job: Long? = null): JSObject {
         init()
         val entries = JSArray()
         val out = JSObject()
@@ -63,27 +99,39 @@ object YouTube {
             out.put("entries", entries)
             return out
         }
-        val service = ServiceList.YouTube
-        val info = PlaylistInfo.getInfo(service, url)
-        out.put("title", info.name)
-        val max = limit ?: 5000
-        val deadline = System.currentTimeMillis() + MIX_LOOKUP_MS
-        val seen = HashSet<String>()
-        var items = info.relatedItems
-        var next: Page? = info.nextPage
-        while (true) {
-            for (item in items) {
-                if (seen.size >= max) break
-                if (!seen.add(item.url)) continue
-                entries.put(JSObject().put("url", item.url).put("title", item.name))
+        // The minute counts from the start, the first page included.
+        val started = System.currentTimeMillis()
+        currentJob.set(job)
+        try {
+            val cancelled = { job != null && job in cancelledJobs }
+            if (cancelled()) throw LookupCancelled()
+            val service = ServiceList.YouTube
+            val info = PlaylistInfo.getInfo(service, url)
+            out.put("title", info.name)
+            // A Mix the app didn't recognise still gets a Mix's limits.
+            val mix = limit != null || isMixList(info.id)
+            val max = limit ?: if (mix) MIX_BATCH else 5000
+            var next: Page? = info.nextPage
+            val first = ListPage(info.relatedItems.map { it.url to it.name }, next != null)
+            val songs = collectSongs(
+                first,
+                more = {
+                    val page = next?.let { PlaylistInfo.getMoreItems(service, url, it) }
+                    next = page?.takeIf { it.hasNextPage() }?.nextPage
+                    ListPage(page?.items.orEmpty().map { it.url to it.name }, next != null)
+                },
+                max = max,
+                deadlineMs = if (mix) started + MIX_LOOKUP_MS else null,
+                now = System::currentTimeMillis,
+                cancelled = cancelled,
+            )
+            for ((u, t) in songs) entries.put(JSObject().put("url", u).put("title", t))
+        } finally {
+            currentJob.remove()
+            if (job != null) {
+                cancelledJobs.remove(job)
+                runningCalls.remove(job)
             }
-            if (next == null || seen.size >= max) break
-            if (limit != null && seen.isNotEmpty() && System.currentTimeMillis() > deadline) break
-            val page = PlaylistInfo.getMoreItems(service, url, next)
-            // A Mix page with nothing new means it's going round in circles.
-            if (limit != null && page.items.all { it.url in seen }) break
-            items = page.items
-            next = if (page.hasNextPage()) page.nextPage else null
         }
         out.put("entries", entries)
         return out
@@ -152,9 +200,21 @@ private class OkHttpDownloader(private val client: OkHttpClient) : Downloader() 
             builder.removeHeader(name)
             for (v in values) builder.addHeader(name, v)
         }
-        client.newCall(builder.build()).execute().use { resp ->
+        val call = client.newCall(builder.build())
+        val job = YouTube.currentJob.get()
+        if (job != null) YouTube.track(job, call)
+        try {
+            return fetch(call)
+        } finally {
+            if (job != null) YouTube.untrack(job, call)
+        }
+    }
+
+    private fun fetch(call: Call): Response {
+        val request = call.request()
+        call.execute().use { resp ->
             if (resp.code == 429) {
-                throw ReCaptchaException("YouTube is asking for a captcha (too many requests). Try again later.", request.url())
+                throw ReCaptchaException("YouTube is asking for a captcha (too many requests). Try again later.", request.url.toString())
             }
             return Response(
                 resp.code,

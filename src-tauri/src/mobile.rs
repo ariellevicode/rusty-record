@@ -64,6 +64,7 @@ struct ListArgs<'a> {
     url: &'a str,
     playlist: bool,
     limit: Option<u32>,
+    job: u64,
 }
 
 #[derive(Serialize)]
@@ -71,9 +72,17 @@ struct StreamArgs<'a> {
     url: &'a str,
 }
 
+impl Mobile {
+    /// The app's Cancel while a link is still being looked up: stops the
+    /// calls to YouTube, so the download ends now instead of after them.
+    pub fn cancel_lookup(&self, job: u64) {
+        let _ = self.0.run_mobile_plugin::<serde_json::Value>("cancelList", serde_json::json!({ "job": job }));
+    }
+}
+
 impl Resolver for Mobile {
-    fn list(&self, url: &str, playlist: bool, limit: Option<u32>) -> Result<Listing> {
-        self.0.run_mobile_plugin("list", ListArgs { url, playlist, limit }).map_err(plugin_err)
+    fn list(&self, url: &str, playlist: bool, limit: Option<u32>, job: u64) -> Result<Listing> {
+        self.0.run_mobile_plugin("list", ListArgs { url, playlist, limit, job }).map_err(plugin_err)
     }
     fn stream(&self, url: &str) -> Result<Stream> {
         self.0.run_mobile_plugin("stream", StreamArgs { url }).map_err(plugin_err)

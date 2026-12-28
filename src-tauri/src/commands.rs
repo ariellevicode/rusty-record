@@ -326,10 +326,13 @@ pub fn start_download(app: AppHandle, st: State<AppState>, url: String, playlist
 }
 
 #[tauri::command]
-pub fn cancel_download(st: State<AppState>, job: u64) {
-    if let Some(j) = st.jobs.lock().unwrap().get(&job) {
-        j.cancel.cancel();
-    }
+#[cfg_attr(not(target_os = "android"), allow(unused_variables))]
+pub fn cancel_download(app: AppHandle, st: State<AppState>, job: u64) {
+    let Some(cancel) = st.jobs.lock().unwrap().get(&job).map(|j| j.cancel.clone()) else { return };
+    cancel.cancel();
+    // On Android the link lookup runs in Kotlin; tell it too.
+    #[cfg(target_os = "android")]
+    app.state::<crate::mobile::Mobile>().cancel_lookup(job);
 }
 
 /// Downloads still running, so a newly opened window can show them.

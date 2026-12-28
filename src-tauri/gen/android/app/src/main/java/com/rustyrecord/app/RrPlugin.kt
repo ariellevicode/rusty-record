@@ -17,6 +17,13 @@ class ListArgs {
     var playlist: Boolean = false
     /** Stop after this many songs (set for Mixes, which never end). */
     var limit: Int? = null
+    /** The download this lookup is for, so Cancel can stop it. */
+    var job: Long? = null
+}
+
+@InvokeArg
+class CancelArgs {
+    var job: Long = 0
 }
 
 @InvokeArg
@@ -80,11 +87,18 @@ class RrPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(ListArgs::class.java)
         net.execute {
             try {
-                invoke.resolve(YouTube.list(args.url, args.playlist, args.limit))
+                invoke.resolve(YouTube.list(args.url, args.playlist, args.limit, args.job))
             } catch (e: Throwable) {
                 invoke.reject(describe(e))
             }
         }
+    }
+
+    /** The app's Cancel, while a link is still being looked up. */
+    @Command
+    fun cancelList(invoke: Invoke) {
+        YouTube.cancel(invoke.parseArgs(CancelArgs::class.java).job)
+        invoke.resolve()
     }
 
     @Command

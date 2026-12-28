@@ -56,6 +56,10 @@ jobs:
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           npx tauri android build --apk --target aarch64
 
+      - name: Test Kotlin (JVM unit tests)
+        working-directory: src-tauri/gen/android
+        run: ./gradlew :app:testReleaseUnitTest --console=plain
+
       - name: Sign APK
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
