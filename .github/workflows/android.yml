@@ -58,7 +58,12 @@ jobs:
 
       - name: Test Kotlin (JVM unit tests)
         working-directory: src-tauri/gen/android
-        run: ./gradlew :app:testArm64ReleaseUnitTest --console=plain
+        # AGP 9 has unit tests for the debug build type only, one per ABI flavor.
+        run: |
+          ./gradlew :app:testArm64DebugUnitTest --console=plain || {
+            ./gradlew :app:tasks --all --console=plain | grep -i unittest
+            exit 1
+          }
 
       - name: Sign APK
         env:
