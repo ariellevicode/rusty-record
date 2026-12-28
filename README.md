@@ -8,6 +8,7 @@ A tiny, offline-first music player for Windows. Paste a YouTube link (a song or 
 - **Download from YouTube**: one song, or a whole playlist (unlisted playlists work too). Downloading a YouTube playlist automatically creates a matching playlist here. Downloading the same playlist again later adds only the new songs. YouTube Mix links (`list=RD…`) work too: a Mix has no end, so the first 50 songs are downloaded into a "Mix - <song>" playlist.
 - **Playlists**: create, rename, delete, drag to reorder, and drag songs onto a playlist in the sidebar.
 - **Playback**: shuffle, repeat (the repeat button goes off → repeat all → loop the current song, shown with a "1"; also on the mini player, the Android notification and the Windows media overlay), a play queue with "play next" and "add to queue", seek, volume and mute.
+- **Picks up where you left off**: opening the app shows the last song at the same spot, with the same queue, paused until you press play. This also works when the app was killed or the PC shut down mid-song (the spot is saved every 10 seconds while playing).
 - **Mini player** you can turn on and off that stays on top of other windows (button in the bottom right, or from the tray).
 - **Media keys** (play/pause, next, previous) work even while the window is closed.
 - **Windows media overlay**: the current song, artist and cover show in the volume flyout, quick settings and lock screen, with working play/pause, next and previous buttons, even while the window is closed.
@@ -60,6 +61,7 @@ crates/rr-core/      platform-independent core (reusable for a future mobile app
   links.rs           cleans pasted YouTube links, spots Mixes
   tools.rs           first-run download of yt-dlp + Deno, daily yt-dlp update check
   settings.rs        settings.json
+  session.rs         session.json: the queue, song and spot to pick up from
 src-tauri/           desktop shell: commands, tray, windows, media keys
 src/                 UI (vanilla TypeScript): main window + mini player
 .github/workflows/   CI that builds the Windows installer

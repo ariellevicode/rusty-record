@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end test of the Android app on an emulator: start it, play a local
 # song, keep playing in the background, media buttons, a link shared from
-# another app, and a real YouTube download. Results go to $OUT/results.txt,
+# another app, picking up where it left off after being killed, and a real
+# YouTube download. Results go to $OUT/results.txt,
 # with screenshots and the device log.
 set -uo pipefail
 APK="$1"
@@ -144,6 +145,66 @@ if adb push "$TONE" "$music/test/Test Tone - Sine 440.wav" >/dev/null; then
   fi
   adb shell input keyevent KEYCODE_MEDIA_PAUSE; sleep 1
   adb shell am start -n "$PKG/.MainActivity" >/dev/null; sleep 2
+
+  # ---- pick up where you left off after the app is killed ----
+  # force-stop kills the process at once: no chance to save on the way out.
+  restart_app() {
+    adb shell am force-stop "$PKG"; sleep 2
+    [ -z "$(adb shell pidof "$PKG" | tr -d '\r')" ] || echo "(the app is still running after force-stop?)"
+    adb shell am start -W -n "$PKG/.MainActivity" >/dev/null
+    sleep 5
+    connect || return 1
+    for _ in $(seq 1 30); do
+      [ "$(cdp eval 'document.querySelectorAll(".app .bar .t").length' 2>/dev/null)" = "1" ] && return 0
+      sleep 2
+    done
+    return 1
+  }
+  brief() { jq -c '{title: .current.title, playing, position, duration, index, queue: [.queue[].title], error}'; }
+  if [ "$want" = 2 ]; then
+    # Killed in the middle of the second song of two.
+    cdp invoke play_songs "{\"ids\":[$m4a,$id],\"start\":1}" >/dev/null
+    cdp invoke player_cmd '{"action":"seek","value":12}' >/dev/null
+    sleep 13
+    before=$(cdp invoke get_player_state); echo "before the kill: $(echo "$before" | brief)"
+    if restart_app; then
+      st=$(cdp invoke get_player_state); echo "after the restart: $(echo "$st" | brief)"
+      [ "$(echo "$st" | jq --argjson b "$(echo "$before" | jq .position)" \
+        '.current.title == "Sine 440" and .index == 1 and ([.queue[].title] == ["Sine 660", "Sine 440"])
+         and (.playing | not) and .error == null and .position >= 12 and .position > $b - 13 and .position < $b + 5')" = "true" ] \
+        && pass "killed mid-song: same song, spot and queue, paused" || fail "killed mid-song: $(echo "$st" | brief)"
+      shown=$(cdp eval 'document.querySelector(".bar .t").textContent + " " + document.getElementById("pos").textContent')
+      echo "on screen: $shown"
+      case "$shown" in '"Sine 440 0:00"') fail "the restored song and spot show on screen" ;; '"Sine 440 '*) pass "the restored song and spot show on screen" ;; *) fail "the restored song and spot show on screen" ;; esac
+      shot 3b-restored
+      p1=$(echo "$st" | jq .position)
+      cdp invoke player_cmd '{"action":"play"}' >/dev/null; sleep 4
+      st=$(cdp invoke get_player_state)
+      [ "$(echo "$st" | jq --argjson p "$p1" '.playing and .error == null and .position > $p + 2 and .position < $p + 12')" = "true" ] \
+        && pass "play continues from the restored spot" || fail "play continues from the restored spot ($p1): $(echo "$st" | brief)"
+
+      # Killed while paused, and the song's file is deleted before the restart.
+      cdp invoke player_cmd '{"action":"pause"}' >/dev/null; sleep 2
+      p1=$(cdp invoke get_player_state | jq .position)
+      if restart_app; then
+        st=$(cdp invoke get_player_state)
+        [ "$(echo "$st" | jq --argjson p "$p1" '.current.title == "Sine 440" and (.playing | not) and (.position - $p | fabs) < 0.5')" = "true" ] \
+          && pass "killed while paused: exactly the same spot" || fail "killed while paused (was $p1): $(echo "$st" | brief)"
+      else
+        fail "restart after being killed while paused"
+      fi
+      adb shell rm "'$music/test/Test Tone - Sine 440.wav'"
+      if restart_app; then
+        st=$(cdp invoke get_player_state)
+        [ "$(echo "$st" | jq '.current.title == "Sine 660" and (.playing | not) and .position == 0 and .error == null')" = "true" ] \
+          && pass "song file gone: the next song that can play" || fail "song file gone: $(echo "$st" | brief)"
+      else
+        fail "restart after a song's file was deleted"
+      fi
+    else
+      fail "restart after being killed mid-song"
+    fi
+  fi
 else
   fail "copy a test song onto the emulator"
 fi
