@@ -74,9 +74,14 @@ fn tag_from_location(location: &str) -> Option<String> {
 /// Newest yt-dlp version on GitHub. One tiny request: we read the redirect
 /// target instead of downloading a page or calling the rate-limited API.
 fn latest_ytdlp_version() -> Result<String> {
-    let agent = ureq::AgentBuilder::new().redirects(0).timeout(Duration::from_secs(8)).build();
+    let agent = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .new_agent();
     let resp = agent.get(YTDLP_LATEST_PAGE).call().map_err(|e| anyhow!("{e}"))?;
-    let location = resp.header("location").ok_or_else(|| anyhow!("GitHub sent no release link"))?;
+    let location = header(&resp, "location").ok_or_else(|| anyhow!("GitHub sent no release link"))?;
     tag_from_location(location).ok_or_else(|| anyhow!("unexpected release link: {location}"))
 }
 
@@ -241,10 +246,16 @@ impl Tools {
     }
 }
 
+/// A response header as text.
+pub(crate) fn header<'a, B>(resp: &'a ureq::http::Response<B>, name: &str) -> Option<&'a str> {
+    resp.headers().get(name)?.to_str().ok()
+}
+
 fn download(url: &str, dest: &Path, progress: &dyn Fn(f32)) -> Result<()> {
-    let resp = ureq::get(url).call().map_err(|e| anyhow!("{e}"))?;
-    let total: u64 = resp.header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let mut reader = resp.into_reader();
+    let agent = ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(30))).build().new_agent();
+    let resp = agent.get(url).call().map_err(|e| anyhow!("{e}"))?;
+    let total: u64 = header(&resp, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut reader = resp.into_body().into_reader();
     let tmp = dest.with_extension("part");
     let mut file = fs::File::create(&tmp)?;
     let mut buf = vec![0u8; 64 * 1024];
@@ -276,7 +287,7 @@ fn extract_one(zip_path: &Path, name: &str, dest: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(fs::File::open(zip_path)?)?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        if entry.name().rsplit('/').next() == Some(name) {
+        if entry.name()?.rsplit('/').next() == Some(name) {
             let mut out = fs::File::create(dest)?;
             std::io::copy(&mut entry, &mut out)?;
             return Ok(());

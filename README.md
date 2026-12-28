@@ -71,7 +71,7 @@ All the logic lives in `rr-core`, which has no Tauri or desktop dependencies. Ta
 
 ## Releasing
 
-Bump the version in `package.json`, `src-tauri/tauri.conf.json` and `Cargo.toml`, then:
+Bump the version in `package.json`, `src-tauri/tauri.conf.json` and `Cargo.toml` (Android takes its version name and code from `tauri.conf.json`), then:
 
 ```bash
 git tag v0.2.0 && git push --tags
