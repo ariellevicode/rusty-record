@@ -82,7 +82,7 @@ dependencies {
     // Rusty Record: finds YouTube audio streams on Android (yt-dlp can't run here).
     implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.27.2")
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.2.0")
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.5")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
