@@ -47,12 +47,18 @@ impl CancelHandle {
     }
 }
 
+/// Looks up a song in the library by YouTube id.
+pub type Have<'a> = dyn Fn(&str) -> Option<DownloadedMeta> + 'a;
+
 pub struct Request<'a> {
     pub job: u64,
     pub url: &'a str,
     /// Download the whole playlist the link points to.
     pub playlist: bool,
     pub out_dir: &'a Path,
+    /// A song already in the library, by YouTube id, if its file is still
+    /// there. Songs of a Mix found here aren't asked from YouTube again.
+    pub have: Option<&'a Have<'a>>,
 }
 
 /// Is this link a playlist or Mix (or a video inside one)?
@@ -71,11 +77,16 @@ pub const STALL_LIMIT: Duration = Duration::from_secs(180);
 pub struct Limits {
     pub mix_lookup: Duration,
     pub stall: Duration,
+    /// Shortest and longest pause between two songs of a list.
+    pub pause: (Duration, Duration),
 }
+
+/// Pause between two songs of a list: a random time in this range.
+pub const SONG_PAUSE: (Duration, Duration) = (Duration::from_secs(4), Duration::from_secs(10));
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { mix_lookup: MIX_LOOKUP_LIMIT, stall: STALL_LIMIT }
+        Limits { mix_lookup: MIX_LOOKUP_LIMIT, stall: STALL_LIMIT, pause: SONG_PAUSE }
     }
 }
 
@@ -112,36 +123,230 @@ pub fn run_with(
     // Clean link (no si=/pp=… junk); see links.rs.
     let link = crate::links::prepare(req.url, req.playlist);
     on_event(DlEvent::Status { job, msg: "Looking up the link…".into() });
+    let mut said = Said::default();
 
-    // A Mix is read first (bounded in songs *and* time), then its songs are
-    // downloaded one by one. Letting yt-dlp page through the Mix while
-    // downloading gave no sign of life and could run on and on.
-    let mut targets = vec![link.url.clone()];
-    let mut known_title: Option<String> = None;
-    let mut total: Option<u32> = None;
-    if link.kind == crate::links::LinkKind::Mix && link.playlist {
-        match list_mix(&link.url, tools, cancel, job, on_event, limits) {
-            MixList::Cancelled => return done(0, 0, true, None, None),
-            MixList::Failed(e) => return done(0, 0, false, Some(e), None),
-            MixList::Found { ids, title } => {
-                targets = ids.iter().map(|id| format!("https://www.youtube.com/watch?v={id}")).collect();
-                total = Some(ids.len() as u32);
-                known_title = title;
-            }
+    if !(link.kind == crate::links::LinkKind::Mix && link.playlist) {
+        // One song, or a normal playlist: one yt-dlp run.
+        let mut args = vec![if link.playlist { "--yes-playlist" } else { "--no-playlist" }.to_string()];
+        args.extend(link.args.iter().cloned());
+        if link.playlist {
+            // yt-dlp's own pause before each song, so YouTube isn't asked
+            // for song after song with no break.
+            args.extend([
+                "--sleep-interval".to_string(),
+                limits.pause.0.as_secs().to_string(),
+                "--max-sleep-interval".to_string(),
+                limits.pause.1.as_secs().max(limits.pause.0.as_secs()).to_string(),
+            ]);
         }
+        let r = run_once(&req, tools, cancel, on_event, on_item, limits, &args, std::slice::from_ref(&link.url), None, &mut said);
+        let cancelled = cancel.is_cancelled();
+        let error = if cancelled {
+            None
+        } else if r.stopped_for_bot {
+            Some(blocked_message(r.ok, None))
+        } else if r.ok == 0 {
+            Some(r.error(limits))
+        } else {
+            None
+        };
+        if error.is_some() {
+            said.send(job, on_event);
+        }
+        return done(r.ok, r.failed, cancelled, error, r.playlist_title);
     }
 
+    // A Mix: read its songs first (bounded in songs *and* time), then
+    // download them one by one, each in its own yt-dlp run, exactly like
+    // "Just this song", with a pause in between. All 50 in one yt-dlp run,
+    // back to back, got every song refused by YouTube's "not a bot" check
+    // while single songs still worked.
+    let (ids, title) = match list_mix(&link.url, tools, cancel, job, on_event, limits) {
+        MixList::Cancelled => return done(0, 0, true, None, None),
+        MixList::Failed(e) => return done(0, 0, false, Some(e), None),
+        MixList::Found { ids, title } => (ids, title),
+    };
+    let total = ids.len() as u32;
+    let (mut ok, mut failed) = (0u32, 0u32);
+    let mut refused_in_a_row = 0u32;
+    let mut blocked = false;
+    let mut last_error: Option<String> = None;
+    let mut asked_youtube = false;
+    for (i, id) in ids.iter().enumerate() {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let index = i as u32 + 1;
+        // Already in the library (say, from an earlier try that YouTube
+        // stopped): use it, and don't ask YouTube for it again.
+        if let Some(meta) = req.have.and_then(|have| have(id)) {
+            let title = meta.title.clone();
+            on_item(meta);
+            ok += 1;
+            on_event(DlEvent::Item { job, title });
+            continue;
+        }
+        if asked_youtube {
+            let waited = wait_between_songs(limits.pause, cancel, &|left| {
+                on_event(DlEvent::Status { job, msg: format!("Song {index} of {total} starts in {left} s (a short pause between songs keeps YouTube from blocking the download)") })
+            });
+            if !waited {
+                break;
+            }
+        }
+        asked_youtube = true;
+        let url = format!("https://www.youtube.com/watch?v={id}");
+        let r = run_once(&req, tools, cancel, on_event, on_item, limits, &["--no-playlist".to_string()], &[url], Some((index, total)), &mut said);
+        if cancel.is_cancelled() {
+            ok += r.ok;
+            break;
+        }
+        if r.ok > 0 {
+            ok += r.ok;
+            refused_in_a_row = 0;
+            continue;
+        }
+        failed += 1;
+        last_error = Some(r.error(limits));
+        if r.refused_in_a_row > 0 {
+            refused_in_a_row += 1;
+            if refused_in_a_row >= BOT_REFUSALS_TO_STOP {
+                blocked = true;
+                break;
+            }
+        } else {
+            refused_in_a_row = 0;
+        }
+    }
+    let cancelled = cancel.is_cancelled();
+    let error = if cancelled {
+        None
+    } else if blocked {
+        Some(blocked_message(ok, Some(total)))
+    } else if ok == 0 {
+        Some(last_error.unwrap_or_else(|| "Nothing was downloaded. Is the link right?".into()))
+    } else {
+        None
+    };
+    if error.is_some() {
+        said.send(job, on_event);
+    }
+    done(ok, failed, cancelled, error, title);
+}
+
+/// Stop a list after this many songs in a row hit YouTube's "not a bot"
+/// check: from then on it refuses the rest too, and asking again and again
+/// only makes it last longer.
+pub const BOT_REFUSALS_TO_STOP: u32 = 2;
+
+/// Is this YouTube's "Sign in to confirm you're not a bot" refusal?
+pub(crate) fn is_bot_check(e: &str) -> bool {
+    let lower = e.to_lowercase();
+    lower.contains("not a bot") || lower.contains("notbot")
+}
+
+/// What to say when YouTube's bot check stopped a list part way.
+pub(crate) fn blocked_message(ok: u32, total: Option<u32>) -> String {
+    let saved = match total {
+        Some(t) => format!("{ok} of {t} songs are saved"),
+        None if ok == 1 => "1 song is saved".to_string(),
+        None => format!("{ok} songs are saved"),
+    };
+    format!(
+        "YouTube started refusing songs with its \"confirm you're not a bot\" check, so the download stopped. {saved}. \
+         Try the same link again in an hour or so: songs you already have are skipped."
+    )
+}
+
+/// Wait a random time in `range` between two songs, telling `on_tick` the
+/// seconds left. Returns false if the download was cancelled meanwhile.
+pub(crate) fn wait_between_songs(range: (Duration, Duration), cancel: &CancelHandle, on_tick: &dyn Fn(u64)) -> bool {
+    let (lo, hi) = (range.0, range.1.max(range.0));
+    let spread = (hi - lo).as_millis() as u64;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos() as u64).unwrap_or(0);
+    let wait = lo + Duration::from_millis(if spread == 0 { 0 } else { nanos % (spread + 1) });
+    let end = std::time::Instant::now() + wait;
+    let mut last_told = u64::MAX;
+    loop {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        let secs = left.as_secs() + u64::from(left.subsec_millis() > 0);
+        if secs != last_told {
+            last_told = secs;
+            on_tick(secs);
+        }
+        std::thread::sleep(left.min(Duration::from_millis(200)));
+    }
+}
+
+/// What one yt-dlp run came to.
+#[derive(Default)]
+struct Outcome {
+    ok: u32,
+    failed: u32,
+    errors: Vec<String>,
+    start_error: Option<String>,
+    stalled: bool,
+    last_line: String,
+    exit: Option<String>,
+    playlist_title: Option<String>,
+    /// Songs refused by the bot check since the last one that worked.
+    refused_in_a_row: u32,
+    /// We ended the run because of the bot check.
+    stopped_for_bot: bool,
+}
+
+impl Outcome {
+    /// The error to show when nothing was downloaded.
+    fn error(&self, limits: Limits) -> String {
+        if let Some(e) = &self.start_error {
+            return e.clone();
+        }
+        if self.stalled {
+            return format!(
+                "YouTube stopped answering for {} minutes, so the download was stopped. Try again in a bit.{}",
+                limits.stall.as_secs() / 60,
+                last_said(&self.last_line)
+            );
+        }
+        match self.errors.last() {
+            Some(e) => friendly_error(e),
+            None => match &self.exit {
+                Some(s) => format!("yt-dlp exited with {s}"),
+                None => "Nothing was downloaded. Is the link right?".into(),
+            },
+        }
+    }
+}
+
+/// Run yt-dlp once on `targets`. `numbered` is (song, of) when this run is
+/// one song of a list we're going through ourselves.
+#[allow(clippy::too_many_arguments)]
+fn run_once(
+    req: &Request,
+    tools: &Tools,
+    cancel: &CancelHandle,
+    on_event: &dyn Fn(DlEvent),
+    on_item: &mut dyn FnMut(DownloadedMeta),
+    limits: Limits,
+    args: &[String],
+    targets: &[String],
+    numbered: Option<(u32, u32)>,
+    said: &mut Said,
+) -> Outcome {
+    let job = req.job;
+    let mut out = Outcome::default();
     let mut cmd = ytdlp_command(tools);
     // No `--no-part`: with it yt-dlp can't tell a finished file from a half
     // one, so songs that are already downloaded get fetched again. Without
     // it they're skipped ("has already been downloaded") but still reported
     // through `--print after_move`, so playlists keep them in order.
-    if total.is_some() {
-        cmd.arg("--no-playlist");
-    } else {
-        cmd.arg(if link.playlist { "--yes-playlist" } else { "--no-playlist" });
-        cmd.args(&link.args);
-    }
+    cmd.args(args);
     // Native AAC audio (format 140 on YouTube); fall back to any m4a/mp4 audio.
     cmd.args(["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/140"]);
     cmd.args(["--write-thumbnail", "-o", "%(id)s.%(ext)s", "-o", "thumbnail:%(id)s.%(ext)s"]);
@@ -153,42 +358,38 @@ pub fn run_with(
         "--print",
         "after_move:RRDONE %(.{id,title,uploader,artist,creator,duration,filepath,playlist_title})j",
     ]);
-    cmd.arg("--").args(&targets);
+    cmd.arg("--").args(targets);
 
     let lines = match Lines::start(&mut cmd, cancel) {
         Ok(l) => l,
-        Err(e) => return done(0, 0, false, Some(format!("Couldn't start yt-dlp: {e}")), None),
+        Err(e) => {
+            out.start_error = Some(format!("Couldn't start yt-dlp: {e}"));
+            return out;
+        }
     };
 
-    let mut ok = 0u32;
-    let mut failed = 0u32;
-    let mut playlist_title = known_title;
-    let mut errors: Vec<String> = Vec::new();
     let mut last_emit = std::time::Instant::now() - Duration::from_secs(1);
     let mut last_index = 0u32;
-    let mut stalled = false;
-    let mut last_line = String::new();
-    let mut said = Said::default();
     loop {
         let line = match lines.rx.recv_timeout(limits.stall) {
             Ok(l) => l,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // Nothing at all for minutes: stop it rather than spin forever.
-                stalled = true;
+                out.stalled = true;
                 kill_running(cancel);
                 continue;
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if !line.trim().is_empty() {
-            last_line = line.clone();
+            out.last_line = line.clone();
         }
         said.note(&line);
         if let Some(mut p) = parse_progress(&line) {
-            if let Some(t) = total {
+            if let Some((index, count)) = numbered {
                 // Songs are passed one by one, so yt-dlp doesn't number them.
-                p.1 = (ok + failed + 1).min(t);
-                p.2 = t;
+                p.1 = index;
+                p.2 = count;
             }
             // Throttle UI updates to ~6/s (but always report a new song).
             if p.1 != last_index || last_emit.elapsed().as_millis() >= 150 {
@@ -199,55 +400,40 @@ pub fn run_with(
         } else if let Some(json) = line.strip_prefix("RRDONE ") {
             match parse_done(json, req.out_dir) {
                 Some(meta) => {
-                    if playlist_title.is_none() {
-                        playlist_title = meta.playlist_title.clone();
+                    if out.playlist_title.is_none() {
+                        out.playlist_title = meta.playlist_title.clone();
                     }
                     let title = meta.title.clone();
                     on_item(meta);
-                    ok += 1;
+                    out.ok += 1;
+                    out.refused_in_a_row = 0;
                     on_event(DlEvent::Item { job, title });
                 }
-                None => failed += 1,
+                None => out.failed += 1,
             }
         } else if let Some(rest) = line.strip_prefix("ERROR: ") {
-            errors.push(rest.to_string());
-            if total.is_some() {
-                failed += 1;
+            out.errors.push(rest.to_string());
+            out.failed += 1;
+            if is_bot_check(rest) {
+                out.refused_in_a_row += 1;
+                if numbered.is_none() && out.refused_in_a_row >= BOT_REFUSALS_TO_STOP && !out.stopped_for_bot {
+                    // A playlist yt-dlp goes through itself: stop it too.
+                    out.stopped_for_bot = true;
+                    kill_running(cancel);
+                }
             }
-        } else if ok == 0 && failed == 0 && last_index == 0 {
+        } else if out.ok == 0 && out.failed == 0 && last_index == 0 && numbered.is_none() {
             if let Some(msg) = lookup_status(&line) {
                 on_event(DlEvent::Status { job, msg });
             }
         }
     }
-    let status = lines.finish(cancel);
-    if total.is_none() {
-        failed += errors.len() as u32;
+    if let Some(Ok(s)) = lines.finish(cancel) {
+        if !s.success() {
+            out.exit = Some(s.to_string());
+        }
     }
-    let cancelled = cancel.is_cancelled();
-    let error = if cancelled {
-        None
-    } else if stalled && ok == 0 {
-        Some(format!(
-            "YouTube stopped answering for {} minutes, so the download was stopped. Try again in a bit.{}",
-            limits.stall.as_secs() / 60,
-            last_said(&last_line)
-        ))
-    } else if ok == 0 {
-        Some(match errors.last() {
-            Some(e) => friendly_error(e),
-            None => match status {
-                Some(Ok(s)) if !s.success() => format!("yt-dlp exited with {s}"),
-                _ => "Nothing was downloaded. Is the link right?".into(),
-            },
-        })
-    } else {
-        None
-    };
-    if error.is_some() {
-        said.send(job, on_event);
-    }
-    done(ok, failed, cancelled, error, playlist_title);
+    out
 }
 
 fn ytdlp_command(tools: &Tools) -> std::process::Command {
@@ -445,7 +631,7 @@ impl Lines {
         // would also keep our pipes open, so reading would never finish).
         let watched = cancel.child.clone();
         let watcher = std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(100));
             let mut guard = watched.lock().unwrap();
             match guard.as_mut() {
                 Some(tree) => match tree.try_wait() {
@@ -501,7 +687,9 @@ fn parse_progress(line: &str) -> Option<(String, u32, u32, f32)> {
 
 pub(crate) fn friendly_error(e: &str) -> String {
     let lower = e.to_lowercase();
-    if lower.contains(" rdmm") {
+    if is_bot_check(e) {
+        "YouTube asked to confirm you're not a bot and didn't let this download. Try again in an hour or so.".into()
+    } else if lower.contains(" rdmm") {
         "This Mix couldn't be opened. Personal mixes (\"My Mix\") need a sign-in; try the Mix link from a song instead.".into()
     } else if lower.contains("private video") || lower.contains("sign in") {
         format!("This video/playlist needs a sign-in or is private. ({e})")
@@ -546,6 +734,13 @@ fn find_thumb(dir: &Path, id: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    const NO_PAUSE: (Duration, Duration) = (Duration::ZERO, Duration::ZERO);
+
+    /// Default limits without the pause between songs, so tests run fast.
+    fn quick() -> Limits {
+        Limits { pause: NO_PAUSE, ..Limits::default() }
+    }
+
     #[test]
     fn parses_print_line() {
         let m = parse_done(
@@ -572,8 +767,10 @@ mod tests {
     }
 
     /// A fake yt-dlp. `lister` runs for the Mix lookup (`--flat-playlist`);
-    /// the download call prints one finished song per link it gets. Every
-    /// call's arguments are saved, one per line, in list.txt / dl.txt.
+    /// the download call prints one finished song per link it gets (or the
+    /// "not a bot" refusal, once a file named `refuse` exists). The lookup's
+    /// arguments are saved in list.txt; every download run adds a line "RUN"
+    /// and its arguments, one per line, to dl.txt.
     #[cfg(target_os = "linux")]
     fn fake(name: &str, lister: &str) -> Fake {
         use std::os::unix::fs::PermissionsExt;
@@ -592,10 +789,15 @@ case " $* " in
 {lister}
   ;;
 *)
-  for a in "$@"; do echo "$a"; done > '{d}/dl.txt'
+  echo "RUN" >> '{d}/dl.txt'
+  for a in "$@"; do echo "$a"; done >> '{d}/dl.txt'
   for a in "$@"; do
     case "$a" in https://www.youtube.com/watch\?v=*)
       id=${{a#*v=}}
+      if [ -e '{d}/refuse' ]; then
+        echo "ERROR: [youtube] $id: Sign in to confirm you’re not a bot. This helps protect our community." >&2
+        continue
+      fi
       echo "RRDONE {{\"id\":\"$id\",\"title\":\"T $id\",\"filepath\":\"/x/$id.m4a\",\"playlist_title\":\"NA\"}}"
     esac
   done
@@ -617,7 +819,7 @@ esac
             let mut items = 0;
             let t = std::time::Instant::now();
             run_with(
-                Request { job: 1, url, playlist, out_dir: &self.dir },
+                Request { job: 1, url, playlist, out_dir: &self.dir, have: None },
                 &self.tools,
                 &CancelHandle::default(),
                 &|ev| {
@@ -657,7 +859,7 @@ esac
     i=$((i+1)); printf 'RRID id%09d|Mix - Seed\n' $i; printf 'RRID id%09d|Mix - Seed\n' 1; sleep 0.01
   done"#,
         );
-        let (items, done, secs) = f.run(SHARE_LINK, true, Limits::default());
+        let (items, done, secs) = f.run(SHARE_LINK, true, quick());
         assert_eq!(items, 50);
         assert!(secs < 20.0, "took {secs}s");
         let DlEvent::Done { ok, error, playlist_title, .. } = done else { unreachable!() };
@@ -672,6 +874,117 @@ esac
         let links: Vec<&String> = dl.iter().filter(|a| a.starts_with("https://")).collect();
         assert_eq!(links.len(), 50);
         assert_eq!(links[0], "https://www.youtube.com/watch?v=id000000001");
+        // Each song in its own yt-dlp run, like "Just this song".
+        assert_eq!(dl.iter().filter(|a| *a == "RUN").count(), 50);
+    }
+
+    /// A three-song Mix for the tests below.
+    #[cfg(target_os = "linux")]
+    const THREE: &str = "  printf 'RRID aaaaaaaaaaa|Mix - A\\nRRID bbbbbbbbbbb|Mix - A\\nRRID ccccccccccc|Mix - A\\n'";
+
+    /// Songs of a Mix are spaced out: a pause before every song but the first.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mix_songs_are_spaced_out() {
+        let f = fake("paced", THREE);
+        let pause = Duration::from_millis(400);
+        let (items, done, secs) = f.run(SHARE_LINK, true, Limits { pause: (pause, pause), ..Limits::default() });
+        assert_eq!(items, 3);
+        assert!(secs >= 0.8, "two pauses expected, took {secs}s");
+        let DlEvent::Done { error, .. } = done else { unreachable!() };
+        assert_eq!(error, None);
+    }
+
+    /// Once YouTube's bot check refuses two songs in a row, the Mix stops
+    /// there instead of asking for every other song too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bot_check_stops_the_mix_early() {
+        let f = fake(
+            "bot",
+            r#"  i=0
+  while [ $i -lt 50 ]; do i=$((i+1)); printf 'RRID id%09d|Mix - Seed\n' $i; done"#,
+        );
+        std::fs::write(f.dir.join("refuse"), "").unwrap();
+        let (items, done, _) = f.run(SHARE_LINK, true, quick());
+        assert_eq!(items, 0);
+        let DlEvent::Done { ok, failed, error, .. } = done else { unreachable!() };
+        assert_eq!((ok, failed), (0, 2));
+        let error = error.unwrap();
+        assert!(error.contains("not a bot") && error.contains("0 of 50 songs are saved"), "{error}");
+        assert_eq!(f.args("dl.txt").iter().filter(|a| *a == "RUN").count(), 2, "stopped after two refusals");
+    }
+
+    /// Songs already in the library aren't asked from YouTube again, so a
+    /// Mix that was stopped can be carried on later.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn songs_already_saved_are_skipped() {
+        let f = fake("have", THREE);
+        let have = |id: &str| {
+            (id == "bbbbbbbbbbb").then(|| DownloadedMeta {
+                id: id.into(),
+                title: "Saved before".into(),
+                artist: String::new(),
+                duration: 0.0,
+                filepath: format!("/x/{id}.m4a"),
+                thumb: None,
+                playlist_title: None,
+            })
+        };
+        let mut titles = Vec::new();
+        let done = std::cell::RefCell::new(None);
+        run_with(
+            Request { job: 1, url: SHARE_LINK, playlist: true, out_dir: &f.dir, have: Some(&have) },
+            &f.tools,
+            &CancelHandle::default(),
+            &|ev| {
+                if matches!(ev, DlEvent::Done { .. }) {
+                    *done.borrow_mut() = Some(ev);
+                }
+            },
+            &mut |m| titles.push(m.title),
+            quick(),
+        );
+        // In Mix order, the saved one included.
+        assert_eq!(titles, ["T aaaaaaaaaaa", "Saved before", "T ccccccccccc"]);
+        let Some(DlEvent::Done { ok, error, .. }) = done.into_inner() else { panic!() };
+        assert_eq!((ok, error), (3, None));
+        let dl = f.args("dl.txt");
+        assert!(!dl.iter().any(|a| a.ends_with("bbbbbbbbbbb")), "{dl:?}");
+        assert_eq!(dl.iter().filter(|a| *a == "RUN").count(), 2);
+    }
+
+    /// A normal playlist (one yt-dlp run) gets yt-dlp's own pause between
+    /// songs, and is stopped once the bot check refuses two in a row.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bot_check_stops_a_playlist_early() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fake("botlist", "");
+        std::fs::write(
+            &f.tools.ytdlp,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '{}/dl.txt'\nwhile true; do echo 'ERROR: [youtube] x: Sign in to confirm you’re not a bot.' >&2; sleep 0.05; done\n",
+                f.dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&f.tools.ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (_, done, secs) = f.run("https://www.youtube.com/playlist?list=PLabcdefgh", true, Limits::default());
+        assert!(secs < 10.0, "took {secs}s");
+        let DlEvent::Done { error, .. } = done else { unreachable!() };
+        assert!(error.unwrap().contains("0 songs are saved"));
+        let dl = f.args("dl.txt");
+        let at = dl.iter().position(|a| a == "--sleep-interval").expect("no pause between songs");
+        assert_eq!((dl[at + 1].as_str(), dl[at + 3].as_str()), ("4", "10"));
+    }
+
+    #[test]
+    fn bot_check_message_is_plain() {
+        let e = friendly_error("[youtube] x: Sign in to confirm you’re not a bot. Use --cookies-from-browser");
+        assert!(e.contains("not a bot") && !e.contains("private"), "{e}");
+        assert!(blocked_message(3, Some(50)).contains("3 of 50 songs are saved"));
     }
 
     /// YouTube goes quiet halfway through the Mix: we go on with what we have
@@ -680,7 +993,7 @@ esac
     #[test]
     fn slow_mix_lookup_keeps_what_it_found() {
         let f = fake("slow", "  printf 'RRID aaaaaaaaaaa|NA\\nRRID bbbbbbbbbbb|NA\\n'; sleep 600");
-        let limits = Limits { mix_lookup: Duration::from_secs(2), stall: STALL_LIMIT };
+        let limits = Limits { mix_lookup: Duration::from_secs(2), stall: STALL_LIMIT, pause: NO_PAUSE };
         let (items, done, secs) = f.run(SHARE_LINK, true, limits);
         assert!(secs < 10.0, "took {secs}s");
         assert_eq!(items, 2);
@@ -694,7 +1007,7 @@ esac
     #[test]
     fn silent_mix_lookup_gives_an_error() {
         let f = fake("silent", "  sleep 600");
-        let limits = Limits { mix_lookup: Duration::from_secs(2), stall: STALL_LIMIT };
+        let limits = Limits { mix_lookup: Duration::from_secs(2), stall: STALL_LIMIT, pause: NO_PAUSE };
         let (items, done, secs) = f.run(SHARE_LINK, true, limits);
         assert!(secs < 10.0, "took {secs}s");
         assert_eq!(items, 0);
@@ -709,7 +1022,7 @@ esac
     #[test]
     fn just_this_song_from_a_mix() {
         let f = fake("single", "  exit 1");
-        let (items, _, _) = f.run(SHARE_LINK, false, Limits::default());
+        let (items, _, _) = f.run(SHARE_LINK, false, quick());
         assert_eq!(items, 1);
         assert!(f.args("list.txt").is_empty());
         assert_eq!(f.args("dl.txt").last().unwrap(), "https://www.youtube.com/watch?v=_e2zsZGYQ_g");
@@ -731,7 +1044,7 @@ esac
         )
         .unwrap();
         std::fs::set_permissions(&f.tools.ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (items, done, _) = f.run("https://youtu.be/dQw4w9WgXcQ", false, Limits::default());
+        let (items, done, _) = f.run("https://youtu.be/dQw4w9WgXcQ", false, quick());
         let DlEvent::Done { error, .. } = done else { unreachable!() };
         assert_eq!((items, error), (1, None));
         let args = f.args("dl.txt");
@@ -747,7 +1060,7 @@ esac
         let f = fake("stuck", "");
         std::fs::write(&f.tools.ytdlp, "#!/bin/sh\necho '[youtube] Extracting URL'\nsleep 600\n").unwrap();
         std::fs::set_permissions(&f.tools.ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let limits = Limits { mix_lookup: MIX_LOOKUP_LIMIT, stall: Duration::from_secs(2) };
+        let limits = Limits { mix_lookup: MIX_LOOKUP_LIMIT, stall: Duration::from_secs(2), pause: NO_PAUSE };
         let (items, done, secs) = f.run("https://youtu.be/dQw4w9WgXcQ", false, limits);
         assert!(secs < 10.0, "took {secs}s");
         assert_eq!(items, 0);
@@ -772,12 +1085,12 @@ esac
         std::fs::set_permissions(&f.tools.ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
         let events = std::cell::RefCell::new(Vec::new());
         run_with(
-            Request { job: 7, url: "https://youtu.be/dQw4w9WgXcQ", playlist: false, out_dir: &f.dir },
+            Request { job: 7, url: "https://youtu.be/dQw4w9WgXcQ", playlist: false, out_dir: &f.dir, have: None },
             &f.tools,
             &CancelHandle::default(),
             &|ev| events.borrow_mut().push(ev),
             &mut |_| {},
-            Limits::default(),
+            quick(),
         );
         let events = events.into_inner();
         let n = events.len();
@@ -817,7 +1130,7 @@ esac
         std::thread::spawn(move || {
             let mut items = 0;
             run(
-                Request { job: 1, url: "https://example.com", playlist: false, out_dir: &out_dir },
+                Request { job: 1, url: "https://example.com", playlist: false, out_dir: &out_dir, have: None },
                 &tools,
                 &cancel,
                 &|_| {},

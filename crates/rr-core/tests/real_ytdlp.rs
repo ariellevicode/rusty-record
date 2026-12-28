@@ -59,7 +59,7 @@ fn real_ytdlp_downloads_a_song_with_a_non_ascii_name() {
     let events = std::cell::RefCell::new(Vec::new());
     let mut items = Vec::new();
     run(
-        Request { job: 1, url: &url, playlist: false, out_dir: &out_dir },
+        Request { job: 1, url: &url, playlist: false, out_dir: &out_dir, have: None },
         &Tools { ytdlp, deno: None },
         &CancelHandle::default(),
         &|ev| {

@@ -88,6 +88,25 @@ impl Db {
             .optional()?)
     }
 
+    /// A song downloaded from YouTube before, by its video id, if its file
+    /// is still there: what a download needs to use it instead of fetching
+    /// it again.
+    pub fn downloaded(&self, yt_id: &str) -> Result<Option<DownloadedMeta>> {
+        let song = self
+            .conn
+            .query_row(&format!("SELECT {SONG_COLS} FROM songs s WHERE s.yt_id = ?1"), [yt_id], song_from_row)
+            .optional()?;
+        Ok(song.filter(|s| Path::new(&s.path).is_file()).map(|s| DownloadedMeta {
+            id: yt_id.to_string(),
+            title: s.title,
+            artist: s.artist,
+            duration: s.duration,
+            filepath: s.path,
+            thumb: s.thumb,
+            playlist_title: None,
+        }))
+    }
+
     pub fn songs_by_ids(&self, ids: &[i64]) -> Result<Vec<Song>> {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
@@ -268,6 +287,34 @@ mod tests {
             thumb: None,
             playlist_title: None,
         }
+    }
+
+    #[test]
+    fn downloaded_needs_the_file() {
+        let db = Db::open_in_memory().unwrap();
+        let dir = std::env::temp_dir().join(format!("rr-db-have-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut here = meta("here");
+        here.filepath = dir.join("here.m4a").to_string_lossy().into_owned();
+        std::fs::write(&here.filepath, b"x").unwrap();
+        db.upsert_downloaded(&here).unwrap();
+        db.upsert_downloaded(&meta("gone")).unwrap();
+        let got = db.downloaded("here").unwrap().unwrap();
+        assert_eq!((got.title.as_str(), got.filepath.as_str()), ("Song here", here.filepath.as_str()));
+        assert!(db.downloaded("gone").unwrap().is_none(), "file was deleted");
+        assert!(db.downloaded("never").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The app answers `Request::have` from a lock it borrows, the way
+    /// commands.rs does.
+    #[test]
+    fn have_can_borrow_the_library() {
+        let db = std::sync::Mutex::new(Db::open_in_memory().unwrap());
+        let have = |id: &str| db.lock().unwrap().downloaded(id).ok().flatten();
+        let dir = std::path::PathBuf::new();
+        let req = crate::downloader::Request { job: 1, url: "x", playlist: false, out_dir: &dir, have: Some(&have) };
+        assert!(req.have.unwrap()("nothing").is_none());
     }
 
     #[test]

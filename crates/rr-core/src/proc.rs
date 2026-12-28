@@ -30,7 +30,19 @@ impl ProcessTree {
             // Own process group, so the whole tree can be killed at once.
             cmd.process_group(0);
         }
-        let child = cmd.spawn()?;
+        // On Linux a program that was just written can't be started while
+        // another thread's child still holds it open ("text file busy"), which
+        // happens in the tests; a moment later it can.
+        let mut tries = 0;
+        let child = loop {
+            match cmd.spawn() {
+                Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                r => break r?,
+            }
+        };
         #[cfg(windows)]
         {
             // Children the program starts from now on land in the job too.

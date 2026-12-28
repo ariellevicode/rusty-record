@@ -114,6 +114,9 @@ class RrPlugin(private val activity: Activity) : Plugin(activity) {
 
     private fun describe(e: Throwable): String {
         val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+        // Keep the name of YouTube's "not a bot" refusal, so the download can
+        // tell it apart and stop the rest of a Mix (rr-core direct.rs).
+        if (e.javaClass.simpleName.contains("Bot")) return "${e.javaClass.simpleName}: $msg"
         return if (e is org.schabi.newpipe.extractor.exceptions.ContentNotAvailableException) {
             "This video is unavailable ($msg)"
         } else {
