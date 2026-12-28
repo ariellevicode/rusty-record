@@ -13,6 +13,7 @@
 
 use crate::decode::FileSource;
 use crate::models::Song;
+use crate::session::Restored;
 use crate::track::{Track, TrackCtl};
 use crate::util::Rng;
 use rodio::source::SamplesConverter;
@@ -87,6 +88,10 @@ pub struct PlayerState {
     pub repeat: Repeat,
     /// The queue in play order.
     pub queue: Vec<Song>,
+    /// For each entry of `queue`, its place in the original (unshuffled) list.
+    /// Only for saving the session; the UI doesn't need it.
+    #[serde(skip)]
+    pub order: Vec<usize>,
     /// Index of `current` inside `queue`.
     pub index: usize,
     pub error: Option<String>,
@@ -97,6 +102,9 @@ pub struct PlayerState {
 pub enum Cmd {
     /// Replace the queue and start playing at `start`.
     Load(Vec<Song>, usize),
+    /// Show the queue, song and spot from last time, paused. Ignored if
+    /// something was already played.
+    Restore(Restored),
     /// Insert a song to play right after the current one.
     PlayNext(Song),
     /// Append to the end of the queue.
@@ -199,6 +207,10 @@ const IDLE_RELEASE: Duration = Duration::from_secs(60);
 /// Open the next song's decoder this long before the current one ends
 /// (plus the crossfade length). Generous next to the 250 ms tick.
 const PRELOAD_LEAD: f64 = 8.0;
+
+/// When restoring, how long to look for a song whose file is still there
+/// (checking a disconnected network drive can take seconds per file).
+const RESTORE_SEARCH: Duration = Duration::from_secs(2);
 
 /// Longest crossfade the engine accepts, in seconds.
 pub const MAX_CROSSFADE: f32 = 12.0;
@@ -347,6 +359,7 @@ impl Engine {
             shuffle: self.shuffle,
             repeat: self.repeat,
             queue: self.order.iter().filter_map(|i| self.tracks.get(*i).cloned()).collect(),
+            order: self.order.clone(),
             index: self.cursor,
             error: self.error.clone(),
             queue_version: self.queue_version,
@@ -406,6 +419,8 @@ impl Engine {
         self.ctl = None;
         self.clear_transition();
         self.error = None;
+        // Set even if opening fails below: the old song's spot isn't this one's.
+        self.resume_at = start;
         let Some(song) = self.current().cloned() else {
             self.playing = false;
             return;
@@ -448,9 +463,50 @@ impl Engine {
             sink.pause();
         }
         self.playing = autoplay;
-        self.resume_at = start;
         self.sink = Some(sink);
         self.ctl = Some(ctl);
+    }
+
+    /// Put back the queue from last time, paused. Doesn't open the audio
+    /// device: pressing play does that, from `resume_at`.
+    fn restore(&mut self, r: Restored) {
+        if !self.tracks.is_empty() || r.songs.is_empty() {
+            return;
+        }
+        self.tracks = r.songs;
+        self.order = r.order;
+        self.cursor = r.index.min(self.order.len().saturating_sub(1));
+        self.queue_version += 1;
+
+        let mut at = r.position;
+        let there = |i: usize| {
+            self.order.get(i).and_then(|t| self.tracks.get(*t)).is_some_and(|s| Path::new(&s.path).is_file())
+        };
+        if !there(self.cursor) {
+            // The file was moved or deleted: the next song that can play. If
+            // none is found (say, a drive that isn't plugged in), stay here.
+            let started = Instant::now();
+            let next = (self.cursor + 1..self.order.len())
+                .chain(0..self.cursor)
+                .take_while(|_| started.elapsed() < RESTORE_SEARCH)
+                .find(|i| there(*i));
+            if let Some(i) = next {
+                self.cursor = i;
+                at = 0.0;
+            }
+        }
+        let Some(song) = self.current().cloned() else { return };
+        // Imported files have no stored length: ask the file, for the seek bar.
+        self.duration = if song.duration > 0.0 {
+            song.duration
+        } else {
+            Self::open(&song).map(|(_, d)| d).unwrap_or(0.0)
+        };
+        // Stopped right at the end: start it over instead of playing nothing.
+        if self.duration > 0.0 && at > self.duration - 1.0 {
+            at = 0.0;
+        }
+        self.resume_at = at;
     }
 
     /// Make the upcoming song the current one (it has started playing).
@@ -642,6 +698,7 @@ impl Engine {
                 self.queue_version += 1;
                 self.load_current(0.0, true);
             }
+            Cmd::Restore(r) => self.restore(r),
             Cmd::PlayNext(song) => {
                 self.tracks.push(song);
                 let idx = self.tracks.len() - 1;
@@ -792,6 +849,7 @@ impl Engine {
                         self.ctl = None;
                         self.clear_transition();
                         self.playing = false;
+                        self.resume_at = 0.0;
                     } else {
                         let play = self.playing;
                         self.load_current(0.0, play);
@@ -1108,6 +1166,90 @@ mod tests {
             b.extend_from_slice(&16384i16.to_le_bytes());
         }
         std::fs::write(path, b).unwrap();
+    }
+
+    /// Two playable files and one that doesn't exist (song 2).
+    fn restorable(dir: &std::path::Path) -> Vec<Song> {
+        std::fs::create_dir_all(dir).unwrap();
+        (1..=3)
+            .map(|id| {
+                let mut s = song(id);
+                let path = dir.join(format!("{id}.wav"));
+                if id != 2 {
+                    write_wav(&path, 1000, 30);
+                }
+                s.path = path.to_string_lossy().into_owned();
+                s.duration = 0.0; // like an imported file
+                s
+            })
+            .collect()
+    }
+
+    #[test]
+    fn restoring_shows_the_last_song_paused_at_its_spot() {
+        let dir = std::env::temp_dir().join(format!("rr-restore-{}", std::process::id()));
+        let songs = restorable(&dir);
+        let restore = |index, position| {
+            let mut e = Engine::new(1.0, true, Repeat::Off);
+            e.handle(Cmd::Restore(Restored { songs: songs.clone(), order: vec![2, 0, 1], index, position }));
+            e
+        };
+
+        let mut e = restore(1, 12.5);
+        let st = e.snapshot();
+        assert_eq!(st.current.as_ref().unwrap().id, 1);
+        assert!(!st.playing, "opening the app never starts the music by itself");
+        assert_eq!((st.index, st.position), (1, 12.5));
+        assert!((st.duration - 30.0).abs() < 0.01, "length read from the file: {}", st.duration);
+        assert_eq!(st.queue.iter().map(|s| s.id).collect::<Vec<_>>(), vec![3, 1, 2], "same shuffled order");
+        assert!(e.stream.is_none(), "the audio device stays closed until play");
+        assert!(st.error.is_none());
+        // What gets saved next is what was restored.
+        let again = crate::Session::from_state(&st);
+        assert_eq!((again.songs, again.order), (vec![1, 2, 3], vec![2, 0, 1]));
+        assert_eq!((again.index, again.position), (1, 12.5));
+        // Turning shuffle off brings back the original order.
+        e.handle(Cmd::Shuffle(false));
+        assert_eq!(e.snapshot().queue.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(e.current().unwrap().id, 1);
+        // Moving the seek bar before pressing play works too.
+        e.handle(Cmd::Seek(20.0));
+        assert_eq!(e.position(), 20.0);
+
+        // The file is gone: the next song that can play, from the start.
+        let e = restore(2, 12.5);
+        assert_eq!((e.current().unwrap().id, e.position()), (3, 0.0));
+
+        // The song had just finished: from the start, not a second of silence.
+        let e = restore(1, 29.9);
+        assert_eq!((e.current().unwrap().id, e.position()), (1, 0.0));
+        std::fs::remove_dir_all(&dir).ok();
+
+        // No file is there (an unplugged drive): keep the song and the spot.
+        let e = restore(1, 12.5);
+        assert_eq!((e.current().unwrap().id, e.position()), (1, 12.5));
+    }
+
+    #[test]
+    fn restoring_never_replaces_what_is_already_there() {
+        let mut e = engine(3, 1);
+        e.handle(Cmd::Restore(Restored { songs: vec![song(9)], order: vec![0], index: 0, position: 5.0 }));
+        assert_eq!(e.current().unwrap().id, 2);
+        assert_eq!(e.tracks.len(), 3);
+    }
+
+    #[test]
+    fn a_song_that_cannot_open_does_not_keep_the_last_spot() {
+        let mut e = engine(3, 0);
+        e.resume_at = 50.0;
+        e.handle(Cmd::Next);
+        assert!(e.error.is_some(), "no such file");
+        assert_eq!((e.cursor, e.position()), (1, 0.0));
+        // Same when the last song in the queue is deleted.
+        e.cursor = 2;
+        e.resume_at = 50.0;
+        e.handle(Cmd::Forget(3));
+        assert_eq!((e.cursor, e.position()), (0, 0.0));
     }
 
     #[test]

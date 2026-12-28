@@ -1,16 +1,18 @@
 use rr_core::downloader::{CancelHandle, DlEvent};
-use rr_core::{Db, Player, Settings};
+use rr_core::{Db, Player, SessionSaver, Settings};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use serde::Serialize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager};
 
 pub struct Paths {
     pub data: PathBuf,
     pub bin: PathBuf,
     pub settings: PathBuf,
+    /// The queue, song and spot to pick up from next time.
+    pub session: PathBuf,
     pub default_music: PathBuf,
 }
 
@@ -23,7 +25,7 @@ impl Paths {
                 .map(|d| d.join("Rusty Record"))
                 .unwrap_or_else(|_| data.join("music"))
         });
-        Ok(Paths { bin: data.join("bin"), settings: data.join("settings.json"), data, default_music })
+        Ok(Paths { bin: data.join("bin"), settings: data.join("settings.json"), session: data.join("session.json"), data, default_music })
     }
 }
 
@@ -64,6 +66,7 @@ pub struct Job {
 pub struct AppState {
     pub db: Mutex<Db>,
     pub player: Player,
+    pub session: Arc<SessionSaver>,
     pub settings: Mutex<Settings>,
     pub paths: Paths,
     /// Running downloads.
@@ -80,10 +83,11 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(db: Db, player: Player, settings: Settings, paths: Paths) -> Self {
+    pub fn new(db: Db, player: Player, session: Arc<SessionSaver>, settings: Settings, paths: Paths) -> Self {
         AppState {
             db: Mutex::new(db),
             player,
+            session,
             settings: Mutex::new(settings),
             paths,
             jobs: Mutex::new(HashMap::new()),

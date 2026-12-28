@@ -15,9 +15,11 @@ mod ui;
 #[cfg(desktop)]
 mod updater;
 
-use rr_core::{Db, Player, Repeat, Settings};
+use rr_core::{Db, Player, Repeat, Session, SessionSaver, Settings};
 use state::{AppState, Paths};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use tauri::{Manager, RunEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -49,7 +51,14 @@ pub fn run() {
             // Allow the webview to show cover art from folders we know about.
             let music_dir = settings.download_dir_or(&paths.default_music);
             ui::allow_dir(&handle, &music_dir);
+            // The queue, song and spot from last time (see rr_core::session).
+            let saved = Session::load(&paths.session);
+            let mut last_time = None;
             if let Ok(songs) = db.songs(None) {
+                if let Some(s) = &saved {
+                    let by_id: HashMap<i64, &rr_core::Song> = songs.iter().map(|s| (s.id, s)).collect();
+                    last_time = s.restore(|id| by_id.get(&id).map(|s| (*s).clone()));
+                }
                 let mut seen = std::collections::HashSet::new();
                 for s in songs {
                     if let Some(parent) = s.thumb.as_deref().and_then(|t| std::path::Path::new(t).parent()) {
@@ -60,25 +69,35 @@ pub fn run() {
                 }
             }
 
+            let session = Arc::new(SessionSaver::new(paths.session.clone(), saved));
+            let saver = session.clone();
             let ui_handle = handle.clone();
             let player = Player::spawn(
                 settings.volume,
                 settings.shuffle,
                 Repeat::parse(&settings.repeat),
-                move |st| ui::on_player_change(&ui_handle, st),
+                move |st| {
+                    saver.on_change(st);
+                    ui::on_player_change(&ui_handle, st);
+                },
             );
             player.send(rr_core::player::Cmd::Crossfade(settings.crossfade_secs as f32));
 
             #[cfg(target_os = "android")]
             mobile::set_player(player.clone());
 
-            app.manage(AppState::new(db, player, settings.clone(), paths));
+            app.manage(AppState::new(db, player.clone(), session, settings.clone(), paths));
 
             #[cfg(desktop)]
             {
                 ui::setup_tray(&handle)?;
                 ui::setup_media_keys(&handle, settings.media_keys)?;
                 updater::spawn_background_checks(&handle);
+            }
+            // After the media overlay has started, so it shows the song too.
+            // It stays paused until the user presses play.
+            if let Some(r) = last_time {
+                player.send(rr_core::player::Cmd::Restore(r));
             }
             ui::open_main(&handle);
             Ok(())
@@ -121,7 +140,9 @@ pub fn run() {
         .run(|app, event| {
             if let RunEvent::Exit = event {
                 // Quitting mid-download must not leave yt-dlp or Deno running.
-                app.state::<AppState>().cancel_all_downloads();
+                let st = app.state::<AppState>();
+                st.cancel_all_downloads();
+                st.session.save_now(&st.player.state());
             }
             if let RunEvent::ExitRequested { code, api, .. } = event {
                 // `code == None` means "the last window closed", not "Quit".
