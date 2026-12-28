@@ -7,6 +7,7 @@
 
 use crate::downloader::{blocked_message, friendly_error, is_bot_check, wait_between_songs, CancelHandle, DlEvent, Request, BOT_REFUSALS_TO_STOP, SONG_PAUSE};
 use crate::models::DownloadedMeta;
+use crate::tools::header;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::fs;
@@ -114,10 +115,12 @@ pub fn run_with(
         return done(0, 0, Some("Nothing to download at that link.".into()), listing.title);
     }
 
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(20))
-        .timeout_read(Duration::from_secs(30))
-        .build();
+    let agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(20)))
+        // Per read, not for the whole song: slow connections are fine.
+        .timeout_per_read(Some(Duration::from_secs(30)))
+        .build()
+        .new_agent();
     let count = listing.entries.len() as u32;
     let (mut ok, mut failed) = (0u32, 0u32);
     let mut last_error: Option<String> = None;
@@ -251,24 +254,24 @@ pub fn download_ranged(
             bail!("cancelled");
         }
         let end = done + CHUNK - 1;
-        let mut r = agent.get(url).set("Range", &format!("bytes={done}-{end}"));
+        let mut r = agent.get(url).header("Range", format!("bytes={done}-{end}"));
         for (k, v) in headers {
-            r = r.set(k, v);
+            r = r.header(k.as_str(), v.as_str());
         }
         let resp = match r.call() {
             Ok(resp) => resp,
             // Asked for bytes past the end: we already have everything.
-            Err(ureq::Error::Status(416, _)) if done > 0 => break,
-            Err(ureq::Error::Status(code, _)) => return Err(anyhow!("the server refused the download (HTTP {code})")),
+            Err(ureq::Error::StatusCode(416)) if done > 0 => break,
+            Err(ureq::Error::StatusCode(code)) => return Err(anyhow!("the server refused the download (HTTP {code})")),
             Err(e) => return Err(anyhow!("network error: {e}")),
         };
-        let whole_file = resp.status() == 200; // server ignored Range
-        if let Some(t) = resp.header("Content-Range").and_then(parse_content_range_total) {
+        let whole_file = resp.status().as_u16() == 200; // server ignored Range
+        if let Some(t) = header(&resp, "content-range").and_then(parse_content_range_total) {
             total = Some(t);
         } else if whole_file {
-            total = resp.header("Content-Length").and_then(|v| v.parse().ok()).or(total);
+            total = header(&resp, "content-length").and_then(|v| v.parse().ok()).or(total);
         }
-        let mut reader = resp.into_reader();
+        let mut reader = resp.into_body().into_reader();
         let mut got: u64 = 0;
         loop {
             if cancel.is_cancelled() {
@@ -314,13 +317,13 @@ fn parse_content_range_total(v: &str) -> Option<u64> {
 
 fn fetch_thumb(agent: &ureq::Agent, url: &str, out_dir: &Path, id: &str) -> Result<String> {
     let resp = agent.get(url).call().map_err(|e| anyhow!("{e}"))?;
-    let ext = match resp.content_type() {
-        "image/webp" => "webp",
-        "image/png" => "png",
+    let ext = match resp.body().mime_type() {
+        Some("image/webp") => "webp",
+        Some("image/png") => "png",
         _ => "jpg",
     };
     let mut bytes = Vec::new();
-    resp.into_reader().take(8 * 1024 * 1024).read_to_end(&mut bytes)?;
+    resp.into_body().into_reader().take(8 * 1024 * 1024).read_to_end(&mut bytes)?;
     if bytes.is_empty() {
         bail!("empty image");
     }

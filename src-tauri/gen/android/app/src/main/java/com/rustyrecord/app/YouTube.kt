@@ -75,7 +75,7 @@ object YouTube {
             for (item in items) {
                 if (seen.size >= max) break
                 if (!seen.add(item.url)) continue
-                entries.put(JSObject().put("url", item.url).put("title", item.name ?: ""))
+                entries.put(JSObject().put("url", item.url).put("title", item.name))
             }
             if (next == null || seen.size >= max) break
             if (limit != null && seen.isNotEmpty() && System.currentTimeMillis() > deadline) break
@@ -123,7 +123,7 @@ object YouTube {
 
         val out = JSObject()
         out.put("id", info.id)
-        out.put("title", info.name ?: info.id)
+        out.put("title", info.name)
         out.put("artist", info.uploaderName ?: "")
         out.put("duration", info.duration.toDouble())
         out.put("audioUrl", audioUrl)
@@ -160,7 +160,7 @@ private class OkHttpDownloader(private val client: OkHttpClient) : Downloader() 
                 resp.code,
                 resp.message,
                 resp.headers.toMultimap(),
-                resp.body?.string(),
+                resp.body.string(),
                 resp.request.url.toString(),
             )
         }
