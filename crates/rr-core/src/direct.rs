@@ -57,7 +57,8 @@ pub struct Stream {
 /// Turns links into streams. Implemented per platform.
 pub trait Resolver {
     /// `limit`: stop after this many songs (set for Mixes, which never end).
-    fn list(&self, url: &str, playlist: bool, limit: Option<u32>) -> Result<Listing>;
+    /// `job`: the download it's for, so the app's Cancel can stop the lookup.
+    fn list(&self, url: &str, playlist: bool, limit: Option<u32>, job: u64) -> Result<Listing>;
     fn stream(&self, url: &str) -> Result<Stream>;
 }
 
@@ -99,10 +100,12 @@ pub fn run_with(
     let limit = is_mix.then_some(crate::links::MIX_BATCH);
     on_event(DlEvent::Status {
         job,
-        msg: if is_mix { "Reading the Mix…" } else { "Looking up the link…" }.into(),
+        msg: if is_mix { "Reading the Mix (this can take up to a minute)…" } else { "Looking up the link…" }.into(),
     });
-    let mut listing = match resolver.list(&link.url, link.playlist, limit) {
+    let mut listing = match resolver.list(&link.url, link.playlist, limit, job) {
         Ok(l) => l,
+        // Cancel stops the lookup, which then fails: that's no error.
+        Err(_) if cancel.is_cancelled() => return done(0, 0, None, None),
         Err(e) => return done(0, 0, Some(friendly_error(&format!("{e:#}"))), None),
     };
     // A Mix repeats songs; keep each once, and never more than asked for.
@@ -394,7 +397,7 @@ mod tests {
 
     struct Fake(String);
     impl Resolver for Fake {
-        fn list(&self, url: &str, _playlist: bool, _limit: Option<u32>) -> Result<Listing> {
+        fn list(&self, url: &str, _playlist: bool, _limit: Option<u32>, _job: u64) -> Result<Listing> {
             Ok(Listing {
                 title: Some("Mix".into()),
                 entries: vec![Entry { url: url.into(), title: "Song".into() }, Entry { url: "bad".into(), title: "Gone".into() }],
@@ -455,7 +458,7 @@ mod tests {
     #[derive(Default)]
     struct Lister(Mutex<Vec<(String, bool, Option<u32>)>>);
     impl Resolver for Lister {
-        fn list(&self, url: &str, playlist: bool, limit: Option<u32>) -> Result<Listing> {
+        fn list(&self, url: &str, playlist: bool, limit: Option<u32>, _job: u64) -> Result<Listing> {
             self.0.lock().unwrap().push((url.into(), playlist, limit));
             // 80 songs, each twice, like a Mix that repeats itself.
             let entries = (0..160)
@@ -510,7 +513,7 @@ mod tests {
     /// YouTube's "not a bot" refusal, as Android reports it.
     struct Refuses(Mutex<u32>);
     impl Resolver for Refuses {
-        fn list(&self, _url: &str, _playlist: bool, _limit: Option<u32>) -> Result<Listing> {
+        fn list(&self, _url: &str, _playlist: bool, _limit: Option<u32>, _job: u64) -> Result<Listing> {
             let entries = (0..50).map(|i| Entry { url: format!("https://www.youtube.com/watch?v=song{i:07}"), title: String::new() }).collect();
             Ok(Listing { title: None, entries })
         }
@@ -555,6 +558,44 @@ mod tests {
                 let e = error.as_deref().unwrap();
                 assert!(e.contains("not a bot") && e.contains("1 of 50 songs are saved"), "{e}");
             }
+            e => panic!("unexpected {e:?}"),
+        }
+    }
+
+    /// Cancel pressed while the link is looked up: the lookup is told which
+    /// download it is, fails when stopped, and that ends as cancelled.
+    struct CancelledLookup<'a>(&'a CancelHandle, Mutex<Option<u64>>);
+    impl Resolver for CancelledLookup<'_> {
+        fn list(&self, _url: &str, _playlist: bool, _limit: Option<u32>, job: u64) -> Result<Listing> {
+            *self.1.lock().unwrap() = Some(job);
+            self.0.cancel();
+            bail!("Cancelled")
+        }
+        fn stream(&self, _url: &str) -> Result<Stream> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn cancel_during_the_lookup() {
+        let dir = std::env::temp_dir().join(format!("rr-direct-cancel-{}", std::process::id()));
+        let cancel = CancelHandle::default();
+        let lookup = CancelledLookup(&cancel, Mutex::new(None));
+        let events = Mutex::new(Vec::new());
+        run_with(
+            Request { job: 9, url: SHARE_LINK, playlist: true, out_dir: &dir, have: None },
+            &lookup,
+            &cancel,
+            &|e| events.lock().unwrap().push(e),
+            &mut |_| {},
+            (Duration::ZERO, Duration::ZERO),
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(*lookup.1.lock().unwrap(), Some(9));
+        let events = events.into_inner().unwrap();
+        assert!(matches!(&events[0], DlEvent::Status { msg, .. } if msg.contains("up to a minute")), "{events:?}");
+        match events.last().unwrap() {
+            DlEvent::Done { cancelled, error, .. } => assert_eq!((*cancelled, error.as_deref()), (true, None)),
             e => panic!("unexpected {e:?}"),
         }
     }
