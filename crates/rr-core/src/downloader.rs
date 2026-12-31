@@ -561,14 +561,15 @@ fn read_lines(pipe: impl std::io::Read + Send + 'static, tx: std::sync::mpsc::Se
 }
 
 /// The last lines yt-dlp printed (not our own progress lines), to show with
-/// an error so a failure can be looked into.
+/// an error so a failure can be looked into. The Android path keeps each
+/// song's original error here too, for the same Details section.
 #[derive(Default)]
-struct Said(std::collections::VecDeque<String>);
+pub(crate) struct Said(std::collections::VecDeque<String>);
 
 impl Said {
     const KEEP: usize = 40;
 
-    fn note(&mut self, line: &str) {
+    pub(crate) fn note(&mut self, line: &str) {
         let line = line.trim_end();
         if line.trim().is_empty() || line.starts_with("RRPROG") || line.starts_with("RRDONE ") || line.starts_with("RRID ") {
             return;
@@ -583,7 +584,7 @@ impl Said {
         self.0.iter().map(String::as_str).collect::<Vec<_>>().join("\n")
     }
 
-    fn send(&self, job: u64, on_event: &dyn Fn(DlEvent)) {
+    pub(crate) fn send(&self, job: u64, on_event: &dyn Fn(DlEvent)) {
         if !self.0.is_empty() {
             on_event(DlEvent::Log { job, text: self.text() });
         }
