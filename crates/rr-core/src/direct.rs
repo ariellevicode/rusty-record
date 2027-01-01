@@ -5,7 +5,7 @@
 //! and the library metadata. It reports the same [`DlEvent`]s as the yt-dlp
 //! path, so the UI doesn't care which one ran.
 
-use crate::downloader::{blocked_message, friendly_error, is_bot_check, wait_between_songs, CancelHandle, DlEvent, Request, BOT_REFUSALS_TO_STOP, SONG_PAUSE};
+use crate::downloader::{blocked_message, friendly_error, is_bot_check, wait_between_songs, CancelHandle, DlEvent, Request, Said, BOT_REFUSALS_TO_STOP, SONG_PAUSE};
 use crate::models::DownloadedMeta;
 use crate::tools::header;
 use anyhow::{anyhow, bail, Context, Result};
@@ -106,7 +106,13 @@ pub fn run_with(
         Ok(l) => l,
         // Cancel stops the lookup, which then fails: that's no error.
         Err(_) if cancel.is_cancelled() => return done(0, 0, None, None),
-        Err(e) => return done(0, 0, Some(friendly_error(&format!("{e:#}"))), None),
+        Err(e) => {
+            let e = format!("{e:#}");
+            let mut said = Said::default();
+            said.note(&format!("Looking up {}: {e}", link.url));
+            said.send(job, on_event);
+            return done(0, 0, Some(friendly_error(&e)), None);
+        }
     };
     // A Mix repeats songs; keep each once, and never more than asked for.
     let mut seen = std::collections::HashSet::new();
@@ -132,6 +138,8 @@ pub fn run_with(
     let mut refused_in_a_row = 0u32;
     let mut blocked = false;
     let mut asked_youtube = false;
+    // Each song's own error, as YouTube gave it, for the job's Details.
+    let mut said = Said::default();
 
     for (i, entry) in listing.entries.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -188,6 +196,8 @@ pub fn run_with(
             Err(e) => {
                 failed += 1;
                 let e = format!("{e:#}");
+                let name = if entry.title.is_empty() { &entry.url } else { &entry.title };
+                said.note(&format!("Song {index} of {count} ({name}): {e}"));
                 last_error = Some(friendly_error(&e));
                 if is_bot_check(&e) {
                     refused_in_a_row += 1;
@@ -200,6 +210,9 @@ pub fn run_with(
                 }
             }
         }
+    }
+    if !cancel.is_cancelled() {
+        said.send(job, on_event);
     }
     let error = if cancel.is_cancelled() {
         None
@@ -552,7 +565,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(*refuses.0.lock().unwrap(), 2, "stopped after two refusals");
         assert_eq!(items, 1);
-        match events.into_inner().unwrap().last().unwrap() {
+        let events = events.into_inner().unwrap();
+        match events.last().unwrap() {
             DlEvent::Done { ok, error, .. } => {
                 assert_eq!(*ok, 1);
                 let e = error.as_deref().unwrap();
@@ -560,6 +574,43 @@ mod tests {
             }
             e => panic!("unexpected {e:?}"),
         }
+        // Details shows YouTube's own words for each refused song.
+        let DlEvent::Log { job: 1, text } = &events[events.len() - 2] else { panic!("no Log before Done: {events:?}") };
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert!(lines[0].starts_with("Song 2 of 50 (https://www.youtube.com/watch?v=song0000001): SignInConfirmNotBotException"), "{text}");
+        assert!(lines[1].starts_with("Song 3 of 50 "), "{text}");
+    }
+
+    struct LookupFails;
+    impl Resolver for LookupFails {
+        fn list(&self, _url: &str, _playlist: bool, _limit: Option<u32>, _job: u64) -> Result<Listing> {
+            bail!("ReCaptchaException: YouTube is asking for a captcha")
+        }
+        fn stream(&self, _url: &str) -> Result<Stream> {
+            unreachable!()
+        }
+    }
+
+    /// A failed lookup keeps its original error for Details too.
+    #[test]
+    fn failed_lookup_has_details() {
+        let dir = std::env::temp_dir().join(format!("rr-direct-lookup-{}", std::process::id()));
+        let events = Mutex::new(Vec::new());
+        run_with(
+            Request { job: 3, url: SHARE_LINK, playlist: true, out_dir: &dir, have: None },
+            &LookupFails,
+            &CancelHandle::default(),
+            &|e| events.lock().unwrap().push(e),
+            &mut |_| {},
+            (Duration::ZERO, Duration::ZERO),
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let events = events.into_inner().unwrap();
+        let n = events.len();
+        let DlEvent::Log { job: 3, text } = &events[n - 2] else { panic!("no Log before Done: {events:?}") };
+        assert!(text.starts_with("Looking up https://") && text.contains("ReCaptchaException"), "{text}");
+        assert!(matches!(&events[n - 1], DlEvent::Done { ok: 0, error: Some(_), .. }));
     }
 
     /// Cancel pressed while the link is looked up: the lookup is told which
